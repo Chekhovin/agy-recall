@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="420" viewBox="0 0 1200 420" role="img" aria-labelledby="wf-title wf-desc">
+  <title id="wf-title">agy-recall execution pipeline and archive recall architecture</title>
+  <desc id="wf-desc">Shows how agy-recall short-circuits in 1ms on normal turns, injects up to 4 UTF-8 budgeted state steps right after a CHECKPOINT, and recalls folded ranges on demand via --expand and --search.</desc>
+
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B0F17"/>
+      <stop offset="100%" stop-color="#101827"/>
+    </linearGradient>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#F59E0B"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="420" rx="22" fill="url(#bg-grad)" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Top Header -->
+  <g id="header" transform="translate(48, 42)">
+    <text x="0" y="0" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="700">PREINVOCATION PIPELINE &amp; ZERO-OVERHEAD RECALL</text>
+    <text x="1104" y="0" text-anchor="end" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18">UTF-8 &lt;= 43 KB / step · Fail-Open "{}"</text>
+  </g>
+
+  <!-- Stage 1: Tail Scanner -->
+  <g id="stage-scan" transform="translate(48, 76)">
+    <rect width="292" height="162" rx="14" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
+    <rect x="18" y="18" width="96" height="28" rx="6" fill="#1E293B"/>
+    <text x="66" y="38" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, monospace" font-size="18" font-weight="600">STEP 1</text>
+    <text x="18" y="74" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="22" font-weight="700">Incremental Tail Scan</text>
+    <text x="18" y="106" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Seek byte offset (~1 ms)</text>
+    <text x="18" y="134" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, monospace" font-size="18">Idle -&gt; "{}" (100% Cache)</text>
+  </g>
+
+  <!-- Connector 1 -> 2 -->
+  <path d="M 340 157 L 384 157" stroke="#F59E0B" stroke-width="2.5" marker-end="url(#arrow-amber)"/>
+  <text x="362" y="143" text-anchor="middle" fill="#F59E0B" font-family="ui-monospace, SFMono-Regular, monospace" font-size="18" font-weight="700">CP!</text>
+
+  <!-- Stage 2: Ground-Truth Extractor -->
+  <g id="stage-extract" transform="translate(392, 76)">
+    <rect width="400" height="162" rx="14" fill="#131C2E" stroke="#F59E0B" stroke-width="1.5"/>
+    <rect x="18" y="18" width="176" height="28" rx="6" fill="#451A03"/>
+    <text x="106" y="38" text-anchor="middle" fill="#FBBF24" font-family="ui-monospace, SFMono-Regular, monospace" font-size="18" font-weight="600">NEW CHECKPOINT</text>
+    <text x="18" y="74" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="22" font-weight="700">4-Layer Delta Extraction</text>
+    <text x="18" y="106" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">1. Native-dedup prompts + /fork lineage</text>
+    <text x="18" y="134" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">2. Subagents + Tool Arcs + Code windows</text>
+  </g>
+
+  <!-- Connector 2 -> 3 -->
+  <path d="M 792 157 L 836 157" stroke="#38BDF8" stroke-width="2.5" marker-end="url(#arrow-cyan)"/>
+
+  <!-- Stage 3: Multi-step Packer -->
+  <g id="stage-inject" transform="translate(844, 76)">
+    <rect width="308" height="162" rx="14" fill="#0F293E" stroke="#38BDF8" stroke-width="1.5"/>
+    <rect x="18" y="18" width="160" height="28" rx="6" fill="#0C4A6E"/>
+    <text x="98" y="38" text-anchor="middle" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, monospace" font-size="18" font-weight="600">INJECTSTEPS[]</text>
+    <text x="18" y="74" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="22" font-weight="700">Safe Multi-Step Pack</text>
+    <text x="18" y="106" fill="#BAE6FD" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">1-4 chunks (&lt; 48 KiB limit)</text>
+    <text x="18" y="134" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, monospace" font-size="18">Brain docs + Episode index</text>
+  </g>
+
+  <!-- Bottom Bar: On-Demand Archive Recall -->
+  <g id="stage-recall" transform="translate(48, 266)">
+    <rect width="1104" height="114" rx="14" fill="#0F172A" stroke="#26354D" stroke-width="1.5"/>
+    <circle cx="34" cy="40" r="7" fill="#38BDF8"/>
+    <text x="54" y="47" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="21" font-weight="700">On-Demand Archive Recall CLI</text>
+    <text x="372" y="47" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19">(0 resident schema tokens · spans /fork ancestors)</text>
+    <text x="54" y="86" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19">agy_recall.py --cid &lt;id&gt; --expand 35-48    |    agy_recall.py --cid &lt;id&gt; --search "keyword"</text>
+  </g>
+</svg>

@@ -1,0 +1,6 @@
+Asset type: Isolated isometric 3D industrial-design object cutout for a GitHub README hero (NO human characters, NO generic brain).
+Subject concept: A precision obsidian-and-quartz "Memory Rehydration Prism / Archive Core" floating at a clean three-quarter angle, facing slightly left. On one side, dense amber-gold micro-plates are tightly compressed into a compact crystal block (representing compacted checkpoint history); on the other side, translucent cyan-blue glass code-slabs and luminous cyan droplets/filaments smoothly fan out and expand back into crisp layered cards (representing lossless context rehydration and recall).
+Color palette: Deep obsidian (#0F172A), icy cyan-blue (#38BDF8), warm amber-gold (#F59E0B), cool silver-slate (#CBD5E1). Strictly DO NOT use any green color anywhere on the object.
+Lighting: Crisp studio rim lighting from top-left, subtle glass refraction, tactile matte anodized metal + frosted quartz glass materials.
+Constraints: Single centered isolated object with generous empty margin (~18% padding on all 4 sides); strictly NO text, NO letters, NO numbers, NO UI chrome, NO logos, NO watermarks, NO floor, NO cast drop shadow on background.
+Background: Perfectly flat, uniform solid chroma-key green (#00FF00) background from edge to edge with zero gradient, zero vignette, and zero shadow.
