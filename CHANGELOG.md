@@ -2,6 +2,11 @@
 
 All notable changes to **agy-recall** are documented in this file.
 
+## [4.0.1] - 2026-11-21
+
+### Fixed
+- **Python 3.10 Compatibility**: Removed a PEP 701 backslash-in-f-string expression in `_resolve_json_pointer()` so all 9 CI matrix jobs (Linux / macOS / Windows × Python 3.10 / 3.12 / 3.13) pass cleanly.
+
 ## [4.0.0] - 2026-11-21
 
 ### Added

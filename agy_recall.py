@@ -2781,7 +2781,8 @@ def _resolve_json_pointer(doc: Any, pointer: str) -> Any:
         if isinstance(cur, dict):
             if tok not in cur:
                 parent_ptr = _encode_json_pointer(tokens[: tokens.index(tok)])
-                raise KeyError(f"Pointer '{pointer}' not found (missing key '{tok}'; try `--list {parent_ptr or '\"\"'}`)")
+                list_hint = f"--list {parent_ptr}" if parent_ptr else "--list"
+                raise KeyError(f"Pointer '{pointer}' not found (missing key '{tok}'; try `{list_hint}`)")
             cur = cur[tok]
         elif isinstance(cur, list):
             if not tok.isdigit():
