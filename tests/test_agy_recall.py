@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Isolated unit & integration tests for agy_recall.py and install.py."""
+"""Isolated unit & integration tests for agy_recall.py (v4) and install.py."""
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -38,13 +39,75 @@ def run_hook_subproc(payload: dict, env_extra: dict | None = None) -> dict:
     return json.loads(proc.stdout.strip() or "{}")
 
 
-def test_utf8_and_step_packing() -> None:
+def run_cli_subproc(argv: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-X", "utf8", str(SCRIPT_PATH), *argv],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+    )
+
+
+def write_jsonl(path: Path, rows: list[dict]) -> None:
+    path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+
+
+def test_utf8_and_anchor_first_packing() -> None:
     sample = "中文测试🚀" * 9000
-    chunks = ar.pack_inject_steps("[AGY-RECALL v3 | checkpoint=10", [sample, sample], ar.MAX_STEP_UTF8_BYTES)
+    pinned = "**PINNED OPENING** --list --select --expand"
+    tail = "## 4. Final Dialogue Anchor\nRecent critical line must survive overflow."
+    chunks = ar.pack_inject_steps(
+        "[AGY-RECALL v4 | checkpoint=10",
+        [sample, sample, sample, sample, tail],
+        ar.MAX_STEP_UTF8_BYTES,
+        pinned_opening=pinned,
+    )
     assert 1 <= len(chunks) <= ar.MAX_INJECT_STEPS
+    assert pinned in chunks[0], "Pinned opening controls/CLI must stay in Part 1"
+    assert "Recent critical line must survive overflow." in chunks[-1], "Tail dialogue must survive overflow"
     for chunk in chunks:
         assert "\ufffd" not in chunk
         assert ar.utf8_len(chunk) <= ar.MAX_STEP_UTF8_BYTES
+
+
+def test_safe_markdown_fence_no_breakout() -> None:
+    nested_md = "# Skill Doc\n```python\nprint('hi')\n```\n````bash\necho nested\n````\n## 1. Inner Heading"
+    wrapped = ar.wrap_code_block(nested_md)
+    first_ln = wrapped.splitlines()[0]
+    last_ln = wrapped.splitlines()[-1]
+    assert first_ln == "`````" and last_ln == "`````", f"Expected 5-backtick fence, got {first_ln!r}"
+    # Fence-safe split must close and reopen fences when splitting an oversized block.
+    big_code = "```\n" + "\n".join(f"line_{i} = 'x' * 60" for i in range(400)) + "\n```"
+    parts = ar._split_section_fence_safe(big_code, 4000)
+    assert len(parts) >= 2
+    for part in parts:
+        assert part.splitlines()[0].startswith("```")
+        assert part.splitlines()[-1].startswith("```")
+
+
+def test_strict_marker_guard_ignores_subagent_quotes() -> None:
+    host_real = (
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+        "[AGY-RECALL v4 | checkpoint=42]\nBody"
+    )
+    host_nudge = (
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+        "[AGY-RECALL HIGH-WATER NUDGE | tokens=460000] Warning"
+    )
+    sub_quoting_recall = (
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n"
+        "[Message] timestamp=2026-11-21T01:00:00Z sender=11111111-2222-3333-4444-555555555555 "
+        "content=Audit note: legacy sessions used [POST-COMPACT REHYDRATION and [AGY-RECALL markers."
+    )
+    sub_quoting_nudge = (
+        "[Message] timestamp=2026-11-21T01:00:00Z sender=11111111-2222-3333-4444-555555555555 "
+        "content=Verified [AGY-RECALL HIGH-WATER NUDGE text."
+    )
+    assert ar.is_recall_system_msg(host_real)
+    assert not ar.is_recall_system_msg(sub_quoting_recall)
+    assert ar.is_nudge_system_msg(host_nudge)
+    assert not ar.is_nudge_system_msg(sub_quoting_nudge)
 
 
 def test_installer_lifecycle() -> None:
@@ -70,31 +133,41 @@ def test_installer_lifecycle() -> None:
         assert "agy-recall" not in after_un and "other-hook" in after_un
 
 
-def test_end_to_end_rehydration_and_cli() -> None:
+def test_end_to_end_rehydration_fork_capture_and_book_cli() -> None:
     with tempfile.TemporaryDirectory(dir=str(REPO_ROOT)) as td:
         root = Path(td)
         ws = root / "workspace"
         ws.mkdir()
         src_files = []
-        for i in range(6):
+        for i in range(4):
             fp = ws / f"mod_{i}.py"
-            fp.write_text("\n".join(f"def fn_{i}_{ln}(): return {ln}" for ln in range(1, 70)), encoding="utf-8")
+            fp.write_text("\n".join(f"def fn_{i}_{ln}(): return {ln}" for ln in range(1, 50)), encoding="utf-8")
             src_files.append(fp)
+
+        # Giant read-only reference doc (> 400 lines) to test File Coverage Map vs Shrink Guard.
+        giant_doc = ws / "reference_manual.md"
+        giant_doc.write_text("\n".join(f"Section line {ln}: specification entry {ln}" for ln in range(1, 620)), encoding="utf-8")
         cmd_file = ws / "cli_helper.py"
         cmd_file.write_text("FLAG = True\n", encoding="utf-8")
+
+        # Skill with embedded triple backticks to verify zero fence breakout.
+        skill_dir = ws / "skills" / "demo-skill"
+        skill_dir.mkdir(parents=True)
+        skill_md = skill_dir / "SKILL.md"
+        skill_md.write_text("---\nname: demo-skill\n---\n# Demo Skill\n```bash\necho inside-skill\n```\n## 1. Inner\nKeep clean.\n", encoding="utf-8")
 
         brain = root / "antigravity" / "brain"
         cid_a = "aaaaaaaa-1111-2222-3333-444444444444"
         logs_a = brain / cid_a / ".system_generated" / "logs"
         logs_a.mkdir(parents=True)
         parent_lines = [
-            {"step_index": 0, "created_at": "2026-11-16T01:00:00Z", "type": "USER_INPUT", "content": "<USER_REQUEST>Parent constraint: stdlib only</USER_REQUEST>"},
-            {"step_index": 1, "created_at": "2026-11-16T01:00:05Z", "type": "PLANNER_RESPONSE", "content": "Ack.", "tool_calls": [{"name": "edit_file", "args": {"Path": str(src_files[0]), "Replacement": "def fn_0_5(): return 5"}}]},
-            {"step_index": 2, "created_at": "2026-11-16T01:00:06Z", "type": "GENERIC", "status": "DONE", "content": "Edited"},
-            {"step_index": 3, "created_at": "2026-11-16T01:02:00Z", "type": "USER_INPUT", "content": "<USER_REQUEST>Post-fork parent chat must stay isolated</USER_REQUEST>"},
+            {"step_index": 0, "created_at": "2026-11-21T01:00:00Z", "type": "USER_INPUT", "content": "<USER_REQUEST>Parent constraint: stdlib only</USER_REQUEST>"},
+            {"step_index": 1, "created_at": "2026-11-21T01:00:05Z", "type": "PLANNER_RESPONSE", "content": "Ack.", "tool_calls": [{"name": "edit_file", "args": {"Path": str(src_files[0]), "Replacement": "def fn_0_5(): return 5"}}]},
+            {"step_index": 2, "created_at": "2026-11-21T01:00:06Z", "type": "GENERIC", "status": "DONE", "content": "Edited"},
+            {"step_index": 3, "created_at": "2026-11-21T01:02:00Z", "type": "USER_INPUT", "content": "<USER_REQUEST>Post-fork parent chat must stay isolated</USER_REQUEST>"},
         ]
-        (logs_a / "transcript_full.jsonl").write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in parent_lines) + "\n", encoding="utf-8")
-        (logs_a / "transcript.jsonl").write_text((logs_a / "transcript_full.jsonl").read_text(encoding="utf-8"), encoding="utf-8")
+        write_jsonl(logs_a / "transcript_full.jsonl", parent_lines)
+        write_jsonl(logs_a / "transcript.jsonl", parent_lines)
 
         cid_b = "bbbbbbbb-1111-2222-3333-444444444444"
         b_root = brain / cid_b
@@ -104,62 +177,286 @@ def test_end_to_end_rehydration_and_cli() -> None:
         (b_root / "架构设计方案.md").write_text("# 方案\n保持单文件零依赖。\n", encoding="utf-8")
 
         sub_cid = "cccccccc-9999-8888-7777-666666666666"
+        giant_err_body = "TRACEBACK_START\n" + "\n".join(f"frame {k}: AssertionError detail_token_{k:04d} 中文校验" for k in range(420)) + "\nTRACEBACK_END"
+        long_prompt = "Final prompt before compaction: " + ("verify lossless cursor and coverage map; " * 8)
         child_lines = [
-            {"step_index": 3, "created_at": "2026-11-16T01:00:10Z", "type": "USER_INPUT", "content": "<USER_REQUEST>Child prompt 1: audit logs</USER_REQUEST>"},
-            {"step_index": 4, "created_at": "2026-11-16T01:00:12Z", "type": "PLANNER_RESPONSE", "input_tokens": 100000, "cache_read_tokens": 360000, "output_tokens": 1000, "content": "Dispatching verifier", "tool_calls": [
+            {"step_index": 3, "created_at": "2026-11-21T01:00:10Z", "type": "USER_INPUT", "content": "<USER_REQUEST>Child prompt 1: audit logs</USER_REQUEST>"},
+            {"step_index": 4, "created_at": "2026-11-21T01:00:12Z", "type": "PLANNER_RESPONSE", "input_tokens": 100000, "cache_read_tokens": 360000, "output_tokens": 1000, "content": "Dispatching verifier", "tool_calls": [
                 {"name": "invoke_subagent", "args": {"Role": "Verifier", "TypeName": "flash-verifier", "Prompt": "Scan logs"}},
                 {"name": "run_command", "args": {"CommandLine": f'bash -lc "cat {cmd_file.name}"'}},
+                {"name": "read_file", "args": {"Path": str(skill_md)}},
+                {"name": "read_file", "args": {"Path": str(giant_doc), "StartLine": 1, "EndLine": 250}},
             ]},
-            {"step_index": 5, "created_at": "2026-11-16T01:00:14Z", "type": "GENERIC", "status": "DONE", "content": f'Created subagent {{"conversationId": "{sub_cid}"}}'},
-            {"step_index": 6, "created_at": "2026-11-16T01:00:20Z", "type": "SYSTEM_MESSAGE", "content": f"[Message] timestamp=2026-11-16T01:00:20Z sender={sub_cid} priority=HIGH content=Subagent finding: UTF-8 boundary verified at line 42"},
-            {"step_index": 7, "created_at": "2026-11-16T01:00:25Z", "type": "USER_INPUT", "content": "<USER_REQUEST>Middle covered prompt</USER_REQUEST>"},
-            {"step_index": 8, "created_at": "2026-11-16T01:00:30Z", "type": "USER_INPUT", "content": "<USER_REQUEST>Final prompt before compaction</USER_REQUEST>"},
-            {"step_index": 9, "created_at": "2026-11-16T01:00:32Z", "type": "PLANNER_RESPONSE", "content": "", "tool_calls": [
+            {"step_index": 5, "created_at": "2026-11-21T01:00:14Z", "type": "GENERIC", "status": "DONE", "content": f'Created subagent {{"conversationId": "{sub_cid}"}}'},
+            # Subagent reply intentionally quotes [AGY-RECALL to prove P0-1 bug stays fixed!
+            {"step_index": 6, "created_at": "2026-11-21T01:00:20Z", "type": "SYSTEM_MESSAGE", "content": f"[Message] timestamp=2026-11-21T01:00:20Z sender={sub_cid} priority=HIGH content=Subagent finding: [AGY-RECALL marker audit passed at line 42"},
+            {"step_index": 7, "created_at": "2026-11-21T01:00:23Z", "type": "PLANNER_RESPONSE", "content": "", "tool_calls": [
+                {"name": "ask_question", "args": {"questions": [{"question": "Choose rollout profile?"}]}},
+            ]},
+            {"step_index": 8, "created_at": "2026-11-21T01:00:25Z", "type": "GENERIC", "status": "DONE", "content": "User selected: balanced"},
+            {"step_index": 9, "created_at": "2026-11-21T01:00:28Z", "type": "USER_INPUT", "content": "<USER_REQUEST>Middle covered prompt</USER_REQUEST>"},
+            {"step_index": 10, "created_at": "2026-11-21T01:00:30Z", "type": "USER_INPUT", "content": f"<USER_REQUEST>{long_prompt}</USER_REQUEST>"},
+            {"step_index": 11, "created_at": "2026-11-21T01:00:32Z", "type": "PLANNER_RESPONSE", "content": "", "tool_calls": [
                 {"name": "run_command", "args": {"CommandLine": "bash -lc 'pytest -q'"}},
                 {"name": "edit_file", "args": {"Path": str(src_files[1]), "Replacement": "def fn_1_20(): return 20"}},
                 {"name": "read_file", "args": {"Path": str(src_files[2]), "StartLine": 25, "EndLine": 45}},
             ]},
-            {"step_index": 10, "created_at": "2026-11-16T01:00:35Z", "type": "GENERIC", "status": "ERROR", "content": "Command exited with code 2.\n\nCommand output:\nAssertionError: line 42 mismatch"},
+            {"step_index": 12, "created_at": "2026-11-21T01:00:35Z", "type": "GENERIC", "status": "ERROR", "content": f"Command exited with code 2.\n\nCommand output:\n{giant_err_body}"},
         ]
 
         full_b = logs_b / "transcript_full.jsonl"
         comp_b = logs_b / "transcript.jsonl"
-        full_b.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in child_lines) + "\n", encoding="utf-8")
-        comp_b.write_text(full_b.read_text(encoding="utf-8"), encoding="utf-8")
+        write_jsonl(full_b, child_lines)
+        write_jsonl(comp_b, child_lines)
 
         payload = {"conversationId": cid_b, "transcriptPath": str(comp_b), "cwd": str(ws), "hookEventName": "PreInvocation"}
         nudge_1 = run_hook_subproc(payload)
         assert "[AGY-RECALL HIGH-WATER NUDGE" in nudge_1["injectSteps"][0]["systemMessage"]["systemMessage"]
         assert run_hook_subproc(payload) == {}
 
-        cp_text = "# Resuming from a compaction\n\n# User Requests\n1. Child prompt 1: audit logs\n2. Middle covered prompt\n3. Final prompt before compaction\n"
+        cp_text = f"# Resuming from a compaction\n\n# User Requests\n1. Child prompt 1: audit logs\n2. Middle covered prompt\n3. {long_prompt}\n"
         with full_b.open("a", encoding="utf-8") as fa, comp_b.open("a", encoding="utf-8") as fc:
-            ln = json.dumps({"step_index": 11, "created_at": "2026-11-16T01:00:40Z", "type": "CHECKPOINT", "content": cp_text}, ensure_ascii=False) + "\n"
+            ln = json.dumps({"step_index": 13, "created_at": "2026-11-21T01:00:40Z", "type": "CHECKPOINT", "content": cp_text}, ensure_ascii=False) + "\n"
             fa.write(ln)
             fc.write(ln)
 
         assert run_hook_subproc({**payload, "hookEventName": "PostInvocation"}) == {}
         rehyd = run_hook_subproc(payload)
         joined = "\n\n".join(s["systemMessage"]["systemMessage"] for s in rehyd["injectSteps"])
-        assert "[AGY-RECALL v3 | checkpoint=11" in joined
+        assert "[AGY-RECALL v4 | checkpoint=13 | profile=balanced" in joined
         assert "Parent constraint: stdlib only" in joined
         assert "Post-fork parent chat must stay isolated" not in joined
         assert "verbatim in native `# User Requests` above" in joined
-        assert "Subagent finding: UTF-8 boundary verified at line 42" in joined
-        assert "exit=2" in joined and "AssertionError: line 42 mismatch" in joined
+        assert "Subagent finding: [AGY-RECALL marker audit passed at line 42" in joined
+        assert "Choose rollout profile?" in joined and "User selected: balanced" in joined
+        assert "exit=2" in joined and "TRACEBACK_START" in joined
         assert "task.md" in joined and "架构设计方案.md" in joined
         assert "cli_helper.py" in joined
+        # Full file excerpt must have exact line numbers & sha256!
+        assert "1: def fn_1_1(): return 1" in joined
+        assert "sha256:" in joined
+        # Giant read-only file should be in File Coverage Map with read/unread line ranges!
+        assert "reference_manual.md" in joined and "read: [1-250]" in joined and "unread: [251-619]" in joined
+        # In-view exact dedup: long_prompt should not be duplicated verbatim in both Section 1 and Section 4!
+        assert "verbatim in §4 Dialogue @ Step 10" in joined
+        # Skill with embedded ``` must use 4-backtick fence!
+        assert "````\n---\nname: demo-skill" in joined
+        # Immutable capture file must exist on disk!
+        cap_file = logs_b / "recall_capture_cp13.json"
+        assert cap_file.is_file()
+        cap_sha = hashlib.sha256(cap_file.read_bytes()).hexdigest()
+        # Next idle turn short-circuits
         assert run_hook_subproc(payload) == {}
 
-        # CLI --expand across /fork + --search
-        p_exp = subprocess.run([sys.executable, "-X", "utf8", str(SCRIPT_PATH), "--transcript", str(full_b), "--expand", "0-6"], capture_output=True, text=True, encoding="utf-8", timeout=10)
-        assert p_exp.returncode == 0 and "Parent constraint: stdlib only" in p_exp.stdout
-        p_srch = subprocess.run([sys.executable, "-X", "utf8", str(SCRIPT_PATH), "--transcript", str(full_b), "--search", "line 42 mismatch"], capture_output=True, text=True, encoding="utf-8", timeout=10)
-        assert p_srch.returncode == 0 and "Step 10" in p_srch.stdout
+        # CLI --list (TOC) JSON & MD
+        p_lst = run_cli_subproc(["--transcript", str(full_b), "--list", "--depth", "2", "--format", "json"])
+        assert p_lst.returncode == 0, p_lst.stdout
+        lst_obj = json.loads(p_lst.stdout)
+        assert lst_obj["ok"] is True and lst_obj["capture_sha256"] == cap_sha
+        ptrs = {e["pointer"] for e in lst_obj["entries"]}
+        assert "/subagents" in ptrs and "/files" in ptrs and "/decisions" in ptrs
+
+        # CLI batch --select with SHA-256 pinning (and fail-closed on wrong SHA!)
+        p_sel = run_cli_subproc([
+            "--transcript", str(full_b), "--select", "/subagents/0", "--select", "/decisions/0",
+            "--capture-sha256", cap_sha, "--format", "json",
+        ])
+        assert p_sel.returncode == 0, p_sel.stdout
+        sel_obj = json.loads(p_sel.stdout)
+        assert sel_obj["eof"] is True and "line 42" in sel_obj["content"] and "balanced" in sel_obj["content"]
+
+        p_bad_sha = run_cli_subproc([
+            "--transcript", str(full_b), "--select", "/subagents/0", "--capture-sha256", "0" * 64,
+        ])
+        assert p_bad_sha.returncode != 0 and "mismatch" in p_bad_sha.stdout.lower()
+
+        # CLI batch multi-range --expand across /fork
+        p_exp = run_cli_subproc(["--transcript", str(full_b), "--expand", "0-1,6,12"])
+        assert p_exp.returncode == 0
+        assert "Parent constraint: stdlib only" in p_exp.stdout
+        assert "line 42" in p_exp.stdout and "TRACEBACK_START" in p_exp.stdout
+
+        # CLI lossless byte-cursor --step pagination: reconstruct entire 22 KB step 12 byte-for-byte!
+        pages: list[str] = []
+        offset = 0
+        step_sha_seen = None
+        for _ in range(12):
+            p_st = run_cli_subproc([
+                "--transcript", str(full_b), "--step", "12",
+                "--offset", str(offset), "--page-bytes", "6000", "--max-output-bytes", "9000", "--format", "json",
+            ])
+            assert p_st.returncode == 0, p_st.stdout
+            assert ar.utf8_len(p_st.stdout) <= 9000 + 2, f"Output exceeded max_output_bytes: {ar.utf8_len(p_st.stdout)}"
+            st_obj = json.loads(p_st.stdout)
+            pages.append(st_obj["content"])
+            step_sha_seen = st_obj["sha256"]
+            if st_obj["eof"]:
+                break
+            assert st_obj["next_command"] and "--transcript" in st_obj["next_command"]
+            offset = st_obj["next_offset"]
+        reconstructed = "".join(pages)
+        assert len(pages) >= 3
+        assert "TRACEBACK_START" in reconstructed and "detail_token_0250" in reconstructed and "TRACEBACK_END" in reconstructed
+        assert hashlib.sha256(reconstructed.encode("utf-8")).hexdigest() == step_sha_seen
+
+        # CLI filtered --search (--errors-only, --order oldest, --limit 0 edge case, JSON output budget)
+        p_srch = run_cli_subproc(["--transcript", str(full_b), "--search", "detail_token_0250", "--errors-only", "--order", "oldest"])
+        assert p_srch.returncode == 0 and "Step 12" in p_srch.stdout
+        p_srch0 = run_cli_subproc(["--transcript", str(full_b), "--search", "detail_token_0250", "--limit", "0", "--format", "json"])
+        assert p_srch0.returncode == 0 and json.loads(p_srch0.stdout)["hits"] == []
+        p_srch_cap = run_cli_subproc(["--transcript", str(full_b), "--search", "Step|detail|Audit|prompt", "--format", "json", "--max-output-bytes", "600"])
+        assert p_srch_cap.returncode == 0 and ar.utf8_len(p_srch_cap.stdout) <= 602
+        p_exp_cap = run_cli_subproc(["--transcript", str(full_b), "--expand", "0-12", "--format", "json", "--max-output-bytes", "900"])
+        assert p_exp_cap.returncode == 0 and ar.utf8_len(p_exp_cap.stdout) <= 902
+
+
+def test_subagent_session_and_node_modules_fallback() -> None:
+    with tempfile.TemporaryDirectory(dir=str(REPO_ROOT)) as td:
+        root = Path(td)
+        pkg_a = root / "node_modules" / "pkg-a"
+        pkg_b = root / "node_modules" / "pkg-b"
+        pkg_a.mkdir(parents=True)
+        pkg_b.mkdir(parents=True)
+        fa = pkg_a / "index.js"
+        fb = pkg_b / "index.js"
+        fa.write_text("export const A = 1;\n", encoding="utf-8")
+        fb.write_text("export const B = 2;\n", encoding="utf-8")
+
+        cid = "dddddddd-1111-2222-3333-444444444444"
+        logs = root / "antigravity" / "brain" / cid / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        lines = [
+            {"step_index": 0, "created_at": "2026-11-21T02:00:00Z", "type": "EPHEMERAL_MESSAGE", "content": "System env"},
+            {"step_index": 1, "created_at": "2026-11-21T02:00:01Z", "type": "SYSTEM_MESSAGE", "content": "Audit pkg-a and pkg-b exports strictly read-only."},
+            {"step_index": 2, "created_at": "2026-11-21T02:00:02Z", "type": "PLANNER_RESPONSE", "input_tokens": 200000, "cache_read_tokens": 280000, "output_tokens": 500, "content": "", "tool_calls": [
+                {"name": "read_file", "args": {"Path": str(fa)}},
+            ]},
+            {"step_index": 3, "created_at": "2026-11-21T02:00:03Z", "type": "GENERIC", "status": "DONE", "content": "export const A = 1;"},
+            {"step_index": 25, "created_at": "2026-11-21T02:00:25Z", "type": "PLANNER_RESPONSE", "content": "", "tool_calls": [
+                {"name": "read_file", "args": {"Path": str(fb)}},
+            ]},
+            {"step_index": 26, "created_at": "2026-11-21T02:00:26Z", "type": "GENERIC", "status": "DONE", "content": "export const B = 2;"},
+        ]
+        full_p = logs / "transcript_full.jsonl"
+        comp_p = logs / "transcript.jsonl"
+        write_jsonl(full_p, lines)
+        write_jsonl(comp_p, lines)
+
+        payload = {"conversationId": cid, "transcriptPath": str(comp_p), "hookEventName": "PreInvocation"}
+        # Subagent session at 480K tokens MUST NOT receive meaningless /compact high-water nudge!
+        assert run_hook_subproc(payload) == {}
+
+        cp_ln = json.dumps({
+            "step_index": 27, "created_at": "2026-11-21T02:00:30Z", "type": "CHECKPOINT",
+            "content": "# Resuming from a compaction\n\n# Parent Agent Messages\n1. Audit pkg-a and pkg-b.\n",
+        }) + "\n"
+        with full_p.open("a", encoding="utf-8") as f1, comp_p.open("a", encoding="utf-8") as f2:
+            f1.write(cp_ln)
+            f2.write(cp_ln)
+
+        rehyd = run_hook_subproc(payload)
+        joined = "\n\n".join(s["systemMessage"]["systemMessage"] for s in rehyd["injectSteps"])
+        assert "Parent Agent Assignment" in joined
+        assert "Audit pkg-a and pkg-b exports strictly read-only." in joined
+        # Explicit node_modules fallback keeps both files visible instead of 0 files!
+        assert "pkg-a" in joined and "pkg-b" in joined
+        # Disambiguated parent/basename in episodes!
+        assert "pkg-a/index.js" in joined or "pkg-b/index.js" in joined
+
+
+def test_multi_compaction_lossless_capture_continuity() -> None:
+    with tempfile.TemporaryDirectory(dir=str(REPO_ROOT)) as td:
+        root = Path(td)
+        ws = root / "ws"
+        ws.mkdir()
+        fp = ws / "app.py"
+        fp.write_text("VALUE = 1\n", encoding="utf-8")
+
+        cid = "eeeeeeee-1111-2222-3333-444444444444"
+        logs = root / "antigravity" / "brain" / cid / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        full_p = logs / "transcript_full.jsonl"
+        comp_p = logs / "transcript.jsonl"
+
+        rows = [
+            {"step_index": 0, "created_at": "2026-11-21T03:00:00Z", "type": "USER_INPUT", "content": "<USER_REQUEST>Early invariant: never drop schema v1</USER_REQUEST>"},
+            {"step_index": 1, "created_at": "2026-11-21T03:00:02Z", "type": "PLANNER_RESPONSE", "content": "Working", "tool_calls": [{"name": "edit_file", "args": {"Path": str(fp), "Replacement": "VALUE = 2"}}]},
+            {"step_index": 2, "created_at": "2026-11-21T03:00:03Z", "type": "GENERIC", "status": "DONE", "content": "OK"},
+            {"step_index": 3, "created_at": "2026-11-21T03:00:05Z", "type": "CHECKPOINT", "content": "# Resuming\n<summary>CP1</summary>"},
+        ]
+        write_jsonl(full_p, rows)
+        write_jsonl(comp_p, rows)
+
+        payload = {"conversationId": cid, "transcriptPath": str(comp_p), "cwd": str(ws), "hookEventName": "PreInvocation"}
+        r1 = run_hook_subproc(payload)
+        assert "checkpoint=3" in r1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert (logs / "recall_capture_cp3.json").is_file()
+
+        # Second compaction later in session must preserve early invariant via verified capture!
+        rows2 = [
+            {"step_index": 4, "created_at": "2026-11-21T03:01:00Z", "type": "USER_INPUT", "content": "<USER_REQUEST>Second phase: finalize tests</USER_REQUEST>"},
+            {"step_index": 5, "created_at": "2026-11-21T03:01:05Z", "type": "CHECKPOINT", "content": "# Resuming\n<summary>CP2</summary>"},
+        ]
+        with full_p.open("a", encoding="utf-8") as f1, comp_p.open("a", encoding="utf-8") as f2:
+            for r in rows2:
+                s = json.dumps(r, ensure_ascii=False) + "\n"
+                f1.write(s)
+                f2.write(s)
+
+        r2 = run_hook_subproc(payload)
+        joined2 = "\n\n".join(s["systemMessage"]["systemMessage"] for s in r2["injectSteps"])
+        assert "checkpoint=5" in joined2
+        assert "Early invariant: never drop schema v1" in joined2
+        assert "Second phase: finalize tests" in joined2
+        assert (logs / "recall_capture_cp5.json").is_file()
+
+
+def test_profile_modes_shrink_progressively() -> None:
+    with tempfile.TemporaryDirectory(dir=str(REPO_ROOT)) as td:
+        root = Path(td)
+        ws = root / "ws"
+        ws.mkdir()
+        mod_f = ws / "core.py"
+        mod_f.write_text("\n".join(f"def core_{i}(): return {i}" for i in range(1, 140)), encoding="utf-8")
+        small_ref = ws / "helper.py"
+        small_ref.write_text("\n".join(f"def helper_{i}(x): return x + {i}" for i in range(1, 110)), encoding="utf-8")
+        big_ref = ws / "reference_book.md"
+        big_ref.write_text("\n".join(f"Spec paragraph {i}: detailed contract clause {i}" for i in range(1, 550)), encoding="utf-8")
+        skill_f = ws / "SKILL.md"
+        skill_f.write_text("---\nname: big-skill\n---\n# Big Skill\n" + ("Guidance line with details.\n" * 240), encoding="utf-8")
+
+        cid = "ffffffff-1111-2222-3333-444444444444"
+        logs = root / "antigravity" / "brain" / cid / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        rows = [
+            {"step_index": 0, "created_at": "2026-11-21T04:00:00Z", "type": "USER_INPUT", "content": "<USER_REQUEST>Build v4</USER_REQUEST>"},
+            {"step_index": 1, "created_at": "2026-11-21T04:00:02Z", "type": "PLANNER_RESPONSE", "content": "Reading", "tool_calls": [
+                {"name": "read_file", "args": {"Path": str(skill_f)}},
+                {"name": "read_file", "args": {"Path": str(small_ref), "StartLine": 1, "EndLine": 100}},
+                {"name": "read_file", "args": {"Path": str(big_ref), "StartLine": 1, "EndLine": 200}},
+                {"name": "edit_file", "args": {"Path": str(mod_f), "Replacement": "def core_50(): return 50"}},
+            ]},
+            {"step_index": 2, "created_at": "2026-11-21T04:00:03Z", "type": "GENERIC", "status": "DONE", "content": "OK"},
+            {"step_index": 35, "created_at": "2026-11-21T04:01:00Z", "type": "CHECKPOINT", "content": "# Resuming\n<summary>CP</summary>"},
+        ]
+        full_p = logs / "transcript_full.jsonl"
+        write_jsonl(full_p, rows)
+
+        _, st_full = ar.build_rehydration(full_p, up_to_checkpoint_step=35, profile="full", write_capture=False)
+        _, st_bal = ar.build_rehydration(full_p, up_to_checkpoint_step=35, profile="balanced", write_capture=False)
+        _, st_prog = ar.build_rehydration(full_p, up_to_checkpoint_step=35, profile="progressive", write_capture=False)
+        assert st_full["utf8_bytes"] > st_bal["utf8_bytes"] > st_prog["utf8_bytes"]
+        assert st_bal["indexed_files"] >= 1 and st_bal["indexed_skills"] >= 1
+        assert st_prog["indexed_files"] > st_bal["indexed_files"]
 
 
 if __name__ == "__main__":
-    test_utf8_and_step_packing()
+    test_utf8_and_anchor_first_packing()
+    test_safe_markdown_fence_no_breakout()
+    test_strict_marker_guard_ignores_subagent_quotes()
     test_installer_lifecycle()
-    test_end_to_end_rehydration_and_cli()
-    print("OK: all agy-recall functional tests passed.")
+    test_end_to_end_rehydration_fork_capture_and_book_cli()
+    test_subagent_session_and_node_modules_fallback()
+    test_multi_compaction_lossless_capture_continuity()
+    test_profile_modes_shrink_progressively()
+    print("OK: all agy-recall v4 functional & regression tests passed (8 suites).")

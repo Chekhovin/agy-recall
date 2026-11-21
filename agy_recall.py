@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
-"""agy-recall — Antigravity PreInvocation hook + on-demand archive recall CLI (v3).
-Lossless post-compaction state rehydration, /fork lineage resolution, episode compartments, and step recall (Codex handoff contract + magic-context episode compartments,
-native CHECKPOINT dedup, Brain Artifacts, Subagent reports, bash -lc path sniffing, and --expand/--search CLI).
+"""agy-recall — Antigravity PreInvocation hook + on-demand archive recall CLI (v4).
+
+Lossless post-compaction state rehydration, cross-/fork lineage resolution, immutable
+checkpoint captures, LoopX-inspired progressive opening + unread file coverage maps,
+and zero-overhead on-demand archive recall CLI (--list, --select, batch --expand,
+byte-cursor --step pagination, and filtered --search).
 """
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 import sys
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+CAPTURE_SCHEMA_VERSION = "agy_recall_capture_v1"
 MARKER_SCAN_PREFIXES = ("[AGY-RECALL", "[POST-COMPACT REHYDRATION")
-MARKER_PREFIX = "[AGY-RECALL v3"
+MARKER_PREFIX = "[AGY-RECALL v4"
 NUDGE_SCAN_PREFIXES = ("[AGY-RECALL HIGH-WATER NUDGE", "[PRE-COMPACT HIGH-WATER NUDGE")
 NUDGE_PREFIX = "[AGY-RECALL HIGH-WATER NUDGE"
 
@@ -29,12 +34,14 @@ MAX_STEP_UTF8_BYTES = 43_000
 MAX_INJECT_STEPS = 4
 
 BUDGET_ALL_USER_BYTES = 14_000
+BUDGET_DECISION_BYTES = 4_000
 BUDGET_SUBAGENT_BYTES = 6_000
 BUDGET_SINGLE_SUBAGENT_BYTES = 1_600
 BUDGET_TOOL_SNAPSHOT_BYTES = 6_500
 BUDGET_SINGLE_TOOL_BYTES = 2_200
 BUDGET_FILES_TOTAL_BYTES = 32_000
 BUDGET_SINGLE_FILE_BYTES = 8_500
+BUDGET_FILE_MAP_BYTES = 4_500
 BUDGET_ARTIFACTS_SKILLS_BYTES = 16_000
 BUDGET_SINGLE_SKILL_BYTES = 6_500
 BUDGET_DIALOGUE_TOTAL_BYTES = 24_500
@@ -48,13 +55,72 @@ MAX_MODIFIED_FILES = 4
 MAX_REFERENCED_FILES = 4
 MAX_BRAIN_ARTIFACTS = 3
 MAX_SUBAGENTS = 4
+MAX_DECISIONS = 6
 MAX_FORK_DEPTH = 8
+MAX_KEPT_CAPTURES = 3
 FRESH_CHECKPOINT_MAX_GAP = 8
 
+# Progressive/Balanced thresholds (shrink-guard informed by LoopX Context Delivery)
+LARGE_REF_FILE_LINES = 400
+LARGE_REF_FILE_BYTES = 12_000
+SKILL_INDEX_MIN_BYTES = 4_500
+SKILL_SHRINK_MIN_SAVINGS = 1_000
+IN_VIEW_DEDUP_MIN_BYTES = 180
+
 DEFAULT_HIGH_WATER_TOKENS = 450_000
+DEFAULT_PROFILE = "balanced"
+VALID_PROFILES = ("balanced", "progressive", "full")
+
 CLI_EXPAND_DEFAULT_BYTES = 12_000
 CLI_EXPAND_VERBOSE_BYTES = 24_000
 CLI_SEARCH_DEFAULT_BYTES = 10_000
+CLI_STEP_PAGE_DEFAULT_BYTES = 12_000
+CLI_MAX_OUTPUT_DEFAULT_BYTES = 16_000
+
+PROFILE_CONFIGS: dict[str, dict[str, Any]] = {
+    "full": {
+        "max_mod_files": 4,
+        "max_ref_files": 4,
+        "files_total_bytes": 32_000,
+        "single_file_bytes": 8_500,
+        "artifacts_skills_bytes": 16_000,
+        "single_skill_bytes": 6_500,
+        "dialogue_total_bytes": 24_500,
+        "recent_verbatim_turns": 12,
+        "index_large_ref_files": False,
+        "index_all_ref_files": False,
+        "index_older_large_skills": False,
+        "index_all_skills": False,
+    },
+    "balanced": {
+        "max_mod_files": 4,
+        "max_ref_files": 3,
+        "files_total_bytes": 24_000,
+        "single_file_bytes": 7_500,
+        "artifacts_skills_bytes": 12_000,
+        "single_skill_bytes": 5_000,
+        "dialogue_total_bytes": 18_500,
+        "recent_verbatim_turns": 10,
+        "index_large_ref_files": True,
+        "index_all_ref_files": False,
+        "index_older_large_skills": True,
+        "index_all_skills": False,
+    },
+    "progressive": {
+        "max_mod_files": 2,
+        "max_ref_files": 0,
+        "files_total_bytes": 12_000,
+        "single_file_bytes": 5_500,
+        "artifacts_skills_bytes": 7_500,
+        "single_skill_bytes": 3_500,
+        "dialogue_total_bytes": 10_500,
+        "recent_verbatim_turns": 6,
+        "index_large_ref_files": True,
+        "index_all_ref_files": True,
+        "index_older_large_skills": True,
+        "index_all_skills": True,
+    },
+}
 
 SKIP_EXTS = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico",
@@ -73,9 +139,8 @@ CMD_SNIFF_EXTS = {
     ".vue", ".svelte", ".md", ".txt",
 }
 
-SKIP_PATH_SUBSTRINGS = (
+HARD_SKIP_PATH_SUBSTRINGS = (
     "/.system_generated/",
-    "/node_modules/",
     "/.git/",
     "/__pycache__/",
     "/dev/shm/",
@@ -88,6 +153,18 @@ SKIP_PATH_SUBSTRINGS = (
     "/.gemini/gemini.md",
     "/browser_sandbox/",
 )
+
+NOISY_DEP_SUBSTRINGS = (
+    "/node_modules/",
+)
+
+# Retained for backward compatibility with callers inspecting SKIP_PATH_SUBSTRINGS.
+SKIP_PATH_SUBSTRINGS = HARD_SKIP_PATH_SUBSTRINGS + NOISY_DEP_SUBSTRINGS
+
+BOILERPLATE_ANCHOR_LINES = {
+    "return", "return none", "return true", "return false", "return {}", "return []",
+    "pass", "break", "continue", "else:", "try:", "finally:", "default:", "{", "}", ");", "];",
+}
 
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n", re.S)
@@ -103,6 +180,12 @@ SUBAGENT_MSG_RE = re.compile(
 )
 SUBAGENT_CREATED_RE = re.compile(r'"conversationId"\s*:\s*"([0-9a-fA-F-]{8,64})"')
 CMD_PATH_TOKEN_RE = re.compile(r"""(?:["']([^"'\r\n]{3,220})["']|([A-Za-z0-9_./\\~:-]{3,180}))""")
+BACKTICK_RUN_RE = re.compile(r"`+")
+FENCE_LINE_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+SYS_MSG_WRAPPER_RE = re.compile(
+    r"\A\s*The following is a <SYSTEM_MESSAGE>[^\n]*\n+(?:<SYSTEM_MESSAGE>\s*\n*)?",
+    re.S,
+)
 
 
 @dataclass
@@ -112,6 +195,7 @@ class FileTouch:
     modified: bool = False
     is_scratch: bool = False
     via_cmd: bool = False
+    is_dep: bool = False
     ranges: list[tuple[int, int]] = field(default_factory=list)
     edit_anchors: list[str] = field(default_factory=list)
 
@@ -122,8 +206,9 @@ class FileTouch:
             "modified": self.modified,
             "is_scratch": self.is_scratch,
             "via_cmd": self.via_cmd,
-            "ranges": [list(r) for r in self.ranges[-6:]],
-            "edit_anchors": self.edit_anchors[-4:],
+            "is_dep": self.is_dep,
+            "ranges": [list(r) for r in self.ranges[-16:]],
+            "edit_anchors": self.edit_anchors[-6:],
         }
 
     @classmethod
@@ -134,6 +219,7 @@ class FileTouch:
             modified=bool(d.get("modified", False)),
             is_scratch=bool(d.get("is_scratch", False)),
             via_cmd=bool(d.get("via_cmd", False)),
+            is_dep=bool(d.get("is_dep", False)),
             ranges=[(int(r[0]), int(r[1])) for r in (d.get("ranges") or []) if isinstance(r, list) and len(r) == 2],
             edit_anchors=[str(a) for a in (d.get("edit_anchors") or [])],
         )
@@ -159,7 +245,7 @@ class SubagentRecord:
             "last_step": self.last_step,
             "status": self.status,
             "prompt_head": self.prompt_head,
-            "reply_excerpt": slice_utf8_head(self.reply_excerpt, 2000),
+            "reply_excerpt": slice_utf8_head(self.reply_excerpt, 8000),
         }
 
     @classmethod
@@ -172,7 +258,7 @@ class SubagentRecord:
             last_step=int(d.get("last_step", 0)),
             status=str(d.get("status", "Running")),
             prompt_head=str(d.get("prompt_head", "")),
-            reply_excerpt=str(d.get("reply_excerpt", "")),
+            reply_excerpt=str(d.get("reply_excerpt", d.get("reply", ""))),
         )
 
 
@@ -196,10 +282,10 @@ class EpisodeSummary:
             "end_step": self.end_step,
             "title": self.title,
             "importance": self.importance,
-            "mod_files": self.mod_files[:5],
-            "ref_files": self.ref_files[:5],
-            "error_steps": self.error_steps[:4],
-            "subagents": self.subagents[:3],
+            "mod_files": self.mod_files[:8],
+            "ref_files": self.ref_files[:8],
+            "error_steps": self.error_steps[:6],
+            "subagents": self.subagents[:4],
             "fork_note": self.fork_note,
         }
 
@@ -260,6 +346,33 @@ def slice_utf8_tail(text: str, max_bytes: int) -> str:
     return chunk[idx:].decode("utf-8", errors="ignore")
 
 
+def slice_utf8_window(raw: bytes, offset: int, max_bytes: int) -> tuple[str, int, int, bool]:
+    """Slice exact UTF-8 safe byte window [start, next_offset) from raw bytes without mid-codepoint splits."""
+    total = len(raw)
+    if offset < 0:
+        offset = 0
+    if offset >= total or max_bytes <= 0:
+        return "", min(offset, total), total, True
+    # Advance start if caller somehow passed a mid-codepoint continuation byte.
+    start = offset
+    while start < total and (raw[start] & 0xC0) == 0x80:
+        start += 1
+    if start >= total:
+        return "", total, total, True
+    end = min(total, start + max_bytes)
+    if end < total:
+        # Step back over incomplete trailing UTF-8 sequence so bytes concatenate losslessly.
+        while end > start and (raw[end] & 0xC0) == 0x80:
+            end -= 1
+        if end == start:
+            # Single multibyte character larger than max_bytes: include the whole codepoint.
+            end = start + 1
+            while end < total and (raw[end] & 0xC0) == 0x80:
+                end += 1
+    text = raw[start:end].decode("utf-8", errors="replace")
+    return text, end, total, (end >= total)
+
+
 def clip_utf8_head_tail(text: str, max_bytes: int, head_ratio: float = 0.68, marker: str = "...[clipped]...") -> str:
     if utf8_len(text) <= max_bytes:
         return text
@@ -275,6 +388,52 @@ def clip_utf8_head_tail(text: str, max_bytes: int, head_ratio: float = 0.68, mar
     return f"{head_s}{marker_block}{tail_s}" if tail_s else head_s
 
 
+def safe_fence(text: str, min_len: int = 3) -> str:
+    """Return a backtick fence strictly longer than any backtick run inside text."""
+    max_run = 0
+    for m in BACKTICK_RUN_RE.finditer(text or ""):
+        run_len = len(m.group(0))
+        if run_len > max_run:
+            max_run = run_len
+    return "`" * max(min_len, max_run + 1)
+
+
+def wrap_code_block(body: str, lang: str = "") -> str:
+    fence = safe_fence(body, 3)
+    return f"{fence}{lang}\n{body}\n{fence}"
+
+
+def strip_system_wrapper(content: str) -> str:
+    """Strip Antigravity host <SYSTEM_MESSAGE> preamble without touching subagent payloads."""
+    s = (content or "").lstrip()
+    m = SYS_MSG_WRAPPER_RE.match(s)
+    if m:
+        return s[m.end():].lstrip()
+    if s.startswith("<SYSTEM_MESSAGE>"):
+        return s[len("<SYSTEM_MESSAGE>"):].lstrip()
+    return s
+
+
+def is_recall_system_msg(content: str) -> bool:
+    """Strict header-anchored check for host-injected agy-recall messages; never matches subagent quotes."""
+    if not content:
+        return False
+    if SUBAGENT_MSG_RE.search(content):
+        return False
+    body = strip_system_wrapper(content)
+    return any(body.startswith(p) for p in MARKER_SCAN_PREFIXES)
+
+
+def is_nudge_system_msg(content: str) -> bool:
+    """Strict header-anchored check for agy-recall high-water nudges; never matches subagent quotes."""
+    if not content:
+        return False
+    if SUBAGENT_MSG_RE.search(content):
+        return False
+    body = strip_system_wrapper(content)
+    return any(body.startswith(p) for p in NUDGE_SCAN_PREFIXES)
+
+
 def is_abs_file_path(path_str: str) -> bool:
     return bool(path_str) and (path_str.startswith("/") or os.path.isabs(path_str))
 
@@ -288,6 +447,11 @@ def is_scratch_path(path_str: str) -> bool:
     return "/brain/" in norm_lower and "/scratch/" in norm_lower
 
 
+def is_dep_path(path_str: str) -> bool:
+    norm_lower = path_str.replace("\\", "/").lower()
+    return any(sub in norm_lower for sub in NOISY_DEP_SUBSTRINGS)
+
+
 def is_brain_root_artifact(path_str: str) -> bool:
     """True for top-level markdown artifacts under .../brain/<cid>/<name>.md (not scratch/ or .system_generated/)."""
     norm = path_str.replace("\\", "/")
@@ -295,6 +459,13 @@ def is_brain_root_artifact(path_str: str) -> bool:
     if len(parts) < 3 or not parts[-1].lower().endswith(".md"):
         return False
     return parts[-3].lower() == "brain" and not parts[-2].startswith(".")
+
+
+def short_display_name(path_str: str, include_parent: bool = False) -> str:
+    p = Path(path_str)
+    if include_parent and p.parent.name:
+        return f"{p.parent.name}/{p.name}"
+    return p.name or path_str
 
 
 def normalize_workspace_uri(raw: str) -> str:
@@ -333,9 +504,27 @@ def norm_ws_text(s: str) -> str:
     return re.sub(r"\s+", " ", (s or "")).strip()
 
 
+def resolve_profile(explicit: str | None = None) -> str:
+    raw = (explicit or os.environ.get("AGY_RECALL_PROFILE") or DEFAULT_PROFILE).strip().lower()
+    return raw if raw in VALID_PROFILES else DEFAULT_PROFILE
+
+
+def render_cli_prefix(script_path: Path | None = None) -> str:
+    """Render a cross-platform runnable Python CLI prefix without assuming bash -lc."""
+    sp = (script_path or Path(__file__)).resolve()
+    if os.name == "nt":
+        path_s = sp.as_posix()
+        py_cmd = "python"
+        return f'{py_cmd} -X utf8 "{path_s}"'
+    py_cmd = "python3"
+    return f"{py_cmd} -X utf8 {shlex.quote(str(sp))}"
+
+
 def parse_native_checkpoint_users(cp_content: str) -> list[str]:
-    """Extract normalized user request snippets already preserved verbatim in native # User Requests."""
-    if not cp_content or "# User Requests" not in cp_content:
+    """Extract normalized user or parent-agent request snippets preserved verbatim in native CHECKPOINT."""
+    if not cp_content:
+        return []
+    if "# User Requests" not in cp_content and "# Parent Agent Messages" not in cp_content:
         return []
     lines = cp_content.splitlines()
     in_sec = False
@@ -343,14 +532,14 @@ def parse_native_checkpoint_users(cp_content: str) -> list[str]:
     cur_buf: list[str] = []
     num_re = re.compile(r"^\s*\d+\.\s+(.*)$")
     for ln in lines:
-        if ln.startswith("# User Requests"):
+        if ln.startswith("# User Requests") or ln.startswith("# Parent Agent Messages"):
             in_sec = True
             continue
         if in_sec and (ln.startswith("<summary>") or ln.startswith("# ")):
             break
         if not in_sec:
             continue
-        if ln.strip().startswith("The following were user requests"):
+        if ln.strip().startswith("The following were "):
             continue
         m = num_re.match(ln)
         if m:
@@ -377,13 +566,17 @@ def is_covered_by_native_cp(utext: str, native_items: list[str]) -> bool:
     return False
 
 
-def is_eligible_text_file(path_str: str) -> bool:
+def is_eligible_text_file(path_str: str, allow_dep: bool = False) -> bool:
     if not is_abs_file_path(path_str):
         return False
     norm_lower = path_str.replace("\\", "/").lower()
-    for sub in SKIP_PATH_SUBSTRINGS:
+    for sub in HARD_SKIP_PATH_SUBSTRINGS:
         if sub in norm_lower:
             return False
+    if not allow_dep:
+        for sub in NOISY_DEP_SUBSTRINGS:
+            if sub in norm_lower:
+                return False
     if Path(path_str).suffix.lower() in SKIP_EXTS:
         return False
     p = Path(path_str)
@@ -437,13 +630,41 @@ def extract_cmd_file_paths(cmd: str, workspace_dirs: list[Path]) -> list[str]:
             except OSError:
                 continue
             pkey = norm_path_key(resolved)
-            if pkey not in seen and is_eligible_text_file(resolved):
+            if pkey not in seen and is_eligible_text_file(resolved, allow_dep=False):
                 seen.add(pkey)
                 found.append(resolved)
                 break
         if len(found) >= 6:
             break
     return found
+
+
+def select_best_edit_anchor(anchor_src: str) -> str:
+    """Pick the most distinctive non-boilerplate line from Target/Replacement for window localization."""
+    best_line = ""
+    best_score = -1
+    for raw_ln in (anchor_src or "").splitlines():
+        s = raw_ln.strip()
+        if len(s) < 8:
+            continue
+        sl = s.lower()
+        if sl in BOILERPLATE_ANCHOR_LINES or s.startswith(("#", "//", "/*", "*")):
+            continue
+        # Prefer lines with identifiers/operators and length 16..100.
+        uniq_chars = len(set(s))
+        score = min(len(s), 90) + uniq_chars * 2
+        if any(k in s for k in ("def ", "class ", "function ", "export ", "const ", "async ", "=>")):
+            score += 40
+        if score > best_score:
+            best_score = score
+            best_line = s[:120]
+    if best_line:
+        return best_line
+    for raw_ln in (anchor_src or "").splitlines():
+        s = raw_ln.strip()
+        if len(s) >= 8:
+            return s[:120]
+    return ""
 
 
 def summarize_tool_calls(tool_calls: list[dict[str, Any]]) -> str:
@@ -471,6 +692,24 @@ def summarize_tool_calls(tool_calls: list[dict[str, Any]]) -> str:
         elif name == "send_message":
             rec = str(args.get("Recipient") or "?")[:8]
             parts.append(f"send_message({rec})")
+        elif name == "swarm":
+            act = str(args.get("action") or "?")
+            nm = str(args.get("name") or "")
+            parts.append(f"swarm({act}{':' + nm if nm else ''})")
+        elif name == "manage_task":
+            act = str(args.get("Action") or "?")
+            tid = str(args.get("TaskId") or "")[:12]
+            parts.append(f"manage_task({act}{':' + tid if tid else ''})")
+        elif name == "call_mcp_tool":
+            srv = str(args.get("ServerName") or "?")
+            tnm = str(args.get("ToolName") or "?")
+            parts.append(f"mcp({srv}.{tnm})")
+        elif name == "ask_question":
+            qs = args.get("questions") or []
+            q0 = norm_ws_text(str((qs[0] or {}).get("question") or ""))[:36] if qs and isinstance(qs[0], dict) else ""
+            parts.append(f"ask_question({q0 or len(qs)})")
+        elif name in ("read_board", "post_message", "swarm_wait"):
+            parts.append(name)
         else:
             parts.append(name)
     if len(tool_calls) > 8:
@@ -493,6 +732,23 @@ def extract_skill_identity(path_str: str, text: str) -> tuple[str, str]:
     return f"doc:{p.name.lower()}", content_sha
 
 
+def extract_markdown_outline(text: str, max_headings: int = 8) -> str:
+    headings: list[str] = []
+    in_fence = False
+    for ln in (text or "").splitlines():
+        if ln.strip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = re.match(r"^(#{1,3})\s+(.+)$", ln.strip())
+        if m:
+            headings.append(norm_ws_text(m.group(2))[:48])
+            if len(headings) >= max_headings:
+                break
+    return " / ".join(headings)
+
+
 def merge_intervals(intervals: list[tuple[int, int]], total_lines: int, gap: int = 10) -> list[tuple[int, int]]:
     valid = [
         (max(1, min(total_lines, a)), max(1, min(total_lines, b)))
@@ -512,6 +768,32 @@ def merge_intervals(intervals: list[tuple[int, int]], total_lines: int, gap: int
     return merged
 
 
+def compute_unread_intervals(read_ranges: list[tuple[int, int]], total_lines: int) -> list[tuple[int, int]]:
+    if total_lines <= 0:
+        return []
+    if not read_ranges:
+        return [(1, total_lines)]
+    covered = merge_intervals(read_ranges, total_lines, gap=1)
+    unread: list[tuple[int, int]] = []
+    cursor = 1
+    for s, e in covered:
+        if s > cursor:
+            unread.append((cursor, s - 1))
+        cursor = max(cursor, e + 1)
+    if cursor <= total_lines:
+        unread.append((cursor, total_lines))
+    return unread
+
+
+def format_intervals(intervals: list[tuple[int, int]], limit: int = 6) -> str:
+    if not intervals:
+        return "none"
+    parts = [f"{a}-{b}" if a != b else str(a) for a, b in intervals[:limit]]
+    if len(intervals) > limit:
+        parts.append(f"+{len(intervals) - limit} more")
+    return ", ".join(parts)
+
+
 def _render_line_windows(lines: list[str], windows: list[tuple[int, int]], total: int, header: str) -> str:
     chunks: list[str] = [header.rstrip("\n")]
     prev_end = 0
@@ -526,44 +808,87 @@ def _render_line_windows(lines: list[str], windows: list[tuple[int, int]], total
     return "\n".join(chunks)
 
 
-def read_file_smart(touch: FileTouch, max_bytes: int) -> str | None:
+def inspect_file_meta(touch: FileTouch) -> dict[str, Any] | None:
+    """Read live file metadata (line count, UTF-8 size, short SHA-256, read/unread coverage)."""
     try:
-        with open(touch.path, "r", encoding="utf-8") as f:
-            text = f.read()
+        raw = Path(touch.path).read_bytes()
+        text = raw.decode("utf-8").replace("\r\n", "\n")
     except (OSError, UnicodeDecodeError):
         return None
     if not text:
         return None
     lines = text.splitlines()
     total = len(lines)
-    if utf8_len(text) <= max_bytes:
-        return f"// Total lines: {total} (full file)\n{text}"
+    sha12 = hashlib.sha256(raw).hexdigest()[:12]
+    read_merged = merge_intervals(touch.ranges, total, gap=1) if touch.ranges else ([] if touch.via_cmd else [(1, min(total, 800))])
+    unread_merged = compute_unread_intervals(read_merged, total)
+    return {
+        "path": touch.path,
+        "text": text,
+        "lines": lines,
+        "total_lines": total,
+        "bytes": len(raw),
+        "sha256": sha12,
+        "read_ranges": read_merged,
+        "unread_ranges": unread_merged,
+    }
+
+
+def read_file_smart_with_meta(
+    touch: FileTouch, max_bytes: int, preloaded: dict[str, Any] | None = None
+) -> tuple[str | None, dict[str, Any] | None]:
+    meta = preloaded if preloaded is not None else inspect_file_meta(touch)
+    if meta is None:
+        return None, None
+    text: str = meta["text"]
+    lines: list[str] = meta["lines"]
+    total: int = meta["total_lines"]
+    sha12: str = meta["sha256"]
+
     if total == 0:
-        return clip_utf8_head_tail(text, max_bytes, 0.68, "... [truncated in middle; read_file for full content] ...")
+        clipped = clip_utf8_head_tail(text, max_bytes, 0.68, "... [truncated in middle; read_file for full content] ...")
+        return clipped, {"total_lines": 0, "sha256": sha12, "mounted_ranges": [], "full": True}
+
+    # Try exact numbered full file first so line numbers match read_file consistently.
+    full_header = f"// Total lines: {total} (full file, sha256:{sha12})\n"
+    numbered_full = full_header + "\n".join(f"{ln}: {line}" for ln, line in enumerate(lines, start=1))
+    if utf8_len(numbered_full) <= max_bytes:
+        return numbered_full, {"total_lines": total, "sha256": sha12, "mounted_ranges": [(1, total)], "full": True}
 
     focus_windows: list[tuple[int, int]] = []
-    for anchor in reversed(touch.edit_anchors[-4:]):
+    for anchor in reversed(touch.edit_anchors[-6:]):
         needle = anchor.strip()
         if not needle:
             continue
+        matched_ln = 0
         for idx, line in enumerate(lines, start=1):
             if needle in line:
-                focus_windows.append((max(1, idx - 20), min(total, idx + 35)))
+                matched_ln = idx
                 break
-    for sl, el in reversed(touch.ranges[-6:]):
+        if matched_ln:
+            focus_windows.append((max(1, matched_ln - 20), min(total, matched_ln + 35)))
+    for sl, el in reversed(touch.ranges[-8:]):
         focus_windows.append((max(1, sl - 15), min(total, el + 20)))
 
     if not focus_windows:
-        omitted_est = max(0, utf8_len(text) - max_bytes)
-        return f"// Total lines: {total}\n" + clip_utf8_head_tail(
-            text,
-            max(128, max_bytes - 32),
+        # Head + tail line-numbered excerpt instead of raw unnumbered clipping.
+        selected: list[tuple[int, int]] = [(1, min(total, 60))]
+        if total > 80:
+            selected = merge_intervals(selected + [(max(1, total - 35), total)], total, gap=5)
+        header_note = f"// Total lines: {total} (head/tail numbered excerpt, sha256:{sha12})\n"
+        out = _render_line_windows(lines, selected, total, header_note)
+        if utf8_len(out) <= max_bytes:
+            return out, {"total_lines": total, "sha256": sha12, "mounted_ranges": selected, "full": False}
+        clipped = clip_utf8_head_tail(
+            out,
+            max(128, max_bytes),
             0.68,
-            f"... [truncated ~{omitted_est} UTF-8 bytes in middle; read_file with StartLine/EndLine] ...",
+            "... [excerpt clipped to fit budget; use read_file with StartLine/EndLine] ...",
         )
+        return clipped, {"total_lines": total, "sha256": sha12, "mounted_ranges": selected, "full": False}
 
-    selected: list[tuple[int, int]] = [(1, min(total, 30))]
-    header_note = f"// Total lines: {total} (range-aware excerpt)\n"
+    selected = [(1, min(total, 30))]
+    header_note = f"// Total lines: {total} (range-aware excerpt, sha256:{sha12})\n"
     for win in focus_windows:
         trial = merge_intervals(selected + [win], total, gap=10)
         rendered = _render_line_windows(lines, trial, total, header_note)
@@ -580,8 +905,14 @@ def read_file_smart(touch: FileTouch, max_bytes: int) -> str | None:
 
     out = _render_line_windows(lines, selected, total, header_note)
     if utf8_len(out) <= max_bytes:
-        return out
-    return clip_utf8_head_tail(out, max_bytes, 0.7, "... [excerpt clipped to fit budget] ...")
+        return out, {"total_lines": total, "sha256": sha12, "mounted_ranges": selected, "full": False}
+    clipped = clip_utf8_head_tail(out, max_bytes, 0.7, "... [excerpt clipped to fit budget] ...")
+    return clipped, {"total_lines": total, "sha256": sha12, "mounted_ranges": selected, "full": False}
+
+
+def read_file_smart(touch: FileTouch, max_bytes: int) -> str | None:
+    out, _ = read_file_smart_with_meta(touch, max_bytes)
+    return out
 
 
 def parse_iso_epoch(ts_str: Any) -> float | None:
@@ -624,6 +955,30 @@ def read_first_step_info(jsonl_path: Path) -> tuple[int, float | None] | None:
     except (OSError, json.JSONDecodeError):
         return None
     return None
+
+
+def detect_subagent_transcript(jsonl_path: Path) -> bool:
+    """Fast heuristic on first ~12 lines: true when session starts as a subagent/worker (no USER_INPUT)."""
+    try:
+        saw_user = False
+        saw_sys_or_ephem = False
+        with open(jsonl_path, "rb") as f:
+            for _ in range(12):
+                raw = f.readline()
+                if not raw:
+                    break
+                if not raw.strip():
+                    continue
+                obj = json.loads(raw.decode("utf-8", "replace"))
+                stype = obj.get("type")
+                if stype == "USER_INPUT":
+                    saw_user = True
+                    break
+                if stype in ("SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE"):
+                    saw_sys_or_ephem = True
+        return (not saw_user) and saw_sys_or_ephem
+    except (OSError, json.JSONDecodeError):
+        return False
 
 
 def find_step_epoch_in_transcript(jsonl_path: Path, target_step: int) -> tuple[int, float | None] | None:
@@ -931,7 +1286,8 @@ def scan_compact_tail(
             need_parse = (
                 b'"CHECKPOINT"' in raw_line
                 or b'"input_tokens"' in raw_line
-                or (b"AGY-RECALL HIGH-WATER NUDGE" in raw_line or b"PRE-COMPACT HIGH-WATER NUDGE" in raw_line)
+                or b"AGY-RECALL HIGH-WATER NUDGE" in raw_line
+                or b"PRE-COMPACT HIGH-WATER NUDGE" in raw_line
             )
             if need_parse:
                 try:
@@ -950,7 +1306,7 @@ def scan_compact_tail(
                         ot = int(obj.get("output_tokens") or 0)
                         if it + ct + ot > 0:
                             latest_tokens = it + ct + ot
-                    elif stype == "SYSTEM_MESSAGE" and any(p in str(obj.get("content") or "") for p in NUDGE_SCAN_PREFIXES):
+                    elif stype == "SYSTEM_MESSAGE" and is_nudge_system_msg(str(obj.get("content") or "")):
                         has_nudge = True
                 except (json.JSONDecodeError, ValueError, TypeError):
                     pass
@@ -961,38 +1317,85 @@ def scan_compact_tail(
     return latest_cp, max_step, st_size, latest_tokens, has_nudge
 
 
-def pack_inject_steps(header_tag: str, sections: list[str], max_step_bytes: int = MAX_STEP_UTF8_BYTES) -> list[str]:
+def _split_section_fence_safe(sec: str, limit_b: int) -> list[str]:
+    """Split an oversized section without leaving unclosed markdown code fences across parts."""
+    if utf8_len(sec) <= limit_b:
+        return [sec]
     blocks: list[str] = []
-    for sec in sections:
-        if not sec.strip():
+    cur_lines: list[str] = []
+    cur_b = 0
+    open_fence: str | None = None
+    open_lang: str = ""
+
+    for ln in sec.splitlines():
+        ln_b = utf8_len(ln) + 1
+        fm = FENCE_LINE_RE.match(ln.strip())
+        # Reserve space to safely close an open fence if we need to flush.
+        close_reserve = (utf8_len(open_fence) + 2) if open_fence else 0
+
+        if ln_b > limit_b - close_reserve - 16:
+            if cur_lines:
+                if open_fence:
+                    cur_lines.append(open_fence)
+                blocks.append("\n".join(cur_lines))
+                cur_lines = [f"{open_fence}{open_lang}"] if open_fence else []
+                cur_b = utf8_len(cur_lines[0]) + 1 if cur_lines else 0
+            chunk_ln = slice_utf8_head(ln, max(64, limit_b - close_reserve - 32))
+            cur_lines.append(chunk_ln)
+            cur_b += utf8_len(chunk_ln) + 1
             continue
-        if utf8_len(sec) <= max_step_bytes - 256:
+
+        if cur_b + ln_b + close_reserve > limit_b and cur_lines:
+            if open_fence:
+                cur_lines.append(open_fence)
+            blocks.append("\n".join(cur_lines))
+            cur_lines = [f"{open_fence}{open_lang}"] if open_fence else []
+            cur_b = utf8_len(cur_lines[0]) + 1 if cur_lines else 0
+
+        cur_lines.append(ln)
+        cur_b += ln_b
+        if fm:
+            marker = fm.group(1)
+            rest = fm.group(2).strip()
+            if open_fence is None:
+                open_fence = marker
+                open_lang = rest
+            elif marker[0] == open_fence[0] and len(marker) >= len(open_fence) and not rest:
+                open_fence = None
+                open_lang = ""
+
+    if cur_lines:
+        if open_fence:
+            cur_lines.append(open_fence)
+        blocks.append("\n".join(cur_lines))
+    return blocks
+
+
+def pack_inject_steps(
+    header_tag: str,
+    sections: list[str],
+    max_step_bytes: int = MAX_STEP_UTF8_BYTES,
+    pinned_opening: str = "",
+) -> list[str]:
+    """Pack sections into 1..MAX_INJECT_STEPS UTF-8 chunks while always preserving pinned_opening & tail."""
+    reserve_hdr = utf8_len(header_tag) + 72
+    limit_b = max(512, max_step_bytes - reserve_hdr - 64)
+
+    ordered_inputs: list[str] = []
+    if pinned_opening.strip():
+        ordered_inputs.append(pinned_opening.strip())
+    ordered_inputs.extend(sec for sec in sections if sec.strip())
+
+    blocks: list[str] = []
+    for sec in ordered_inputs:
+        if utf8_len(sec) <= limit_b:
             blocks.append(sec)
         else:
-            cur_lines: list[str] = []
-            cur_b = 0
-            limit_b = max_step_bytes - 512
-            for ln in sec.splitlines():
-                ln_b = utf8_len(ln) + 1
-                if ln_b > limit_b:
-                    if cur_lines:
-                        blocks.append("\n".join(cur_lines))
-                        cur_lines, cur_b = [], 0
-                    blocks.append(slice_utf8_head(ln, limit_b))
-                    continue
-                if cur_b + ln_b > limit_b and cur_lines:
-                    blocks.append("\n".join(cur_lines))
-                    cur_lines, cur_b = [ln], ln_b
-                else:
-                    cur_lines.append(ln)
-                    cur_b += ln_b
-            if cur_lines:
-                blocks.append("\n".join(cur_lines))
+            blocks.extend(_split_section_fence_safe(sec, limit_b))
 
     raw_chunks: list[str] = []
     cur_parts: list[str] = []
     cur_bytes = 0
-    reserve_hdr = utf8_len(header_tag) + 64
 
     for blk in blocks:
         blk_b = utf8_len(blk)
@@ -1008,7 +1411,15 @@ def pack_inject_steps(header_tag: str, sections: list[str], max_step_bytes: int 
         raw_chunks.append("\n\n".join(cur_parts))
 
     if len(raw_chunks) > MAX_INJECT_STEPS:
-        raw_chunks = raw_chunks[:MAX_INJECT_STEPS]
+        # Anchor-First + Tail-Preserve: never silently drop opening controls or latest dialogue/recall commands.
+        dropped = len(raw_chunks) - MAX_INJECT_STEPS
+        kept_head = raw_chunks[: MAX_INJECT_STEPS - 1]
+        tail_chunk = (
+            f"*[{dropped} middle chunk(s) omitted to stay within {MAX_INJECT_STEPS}-step host ceiling; "
+            f"use `--list` / `--select` / `--expand` above for full details]*\n\n"
+            + raw_chunks[-1]
+        )
+        raw_chunks = [*kept_head, tail_chunk]
 
     total_parts = len(raw_chunks)
     final_steps: list[str] = []
@@ -1016,7 +1427,9 @@ def pack_inject_steps(header_tag: str, sections: list[str], max_step_bytes: int 
         part_suffix = f" | part={idx}/{total_parts}]" if total_parts > 1 else "]"
         full_step = f"{header_tag}{part_suffix}\n\n{body}"
         if utf8_len(full_step) > max_step_bytes:
-            full_step = clip_utf8_head_tail(full_step, max_step_bytes, 0.85, "... [part clipped to stay below 48 KiB host limit] ...")
+            full_step = clip_utf8_head_tail(
+                full_step, max_step_bytes, 0.85, "... [part clipped to stay below 48 KiB host limit] ..."
+            )
         final_steps.append(full_step)
     return final_steps
 
@@ -1048,9 +1461,12 @@ def _select_file_touches(
     limit: int,
     modified_only: bool,
 ) -> list[FileTouch]:
+    if limit <= 0:
+        return []
     explicit_ws: list[FileTouch] = []
     cmd_ws: list[FileTouch] = []
     scratch_fallback: list[FileTouch] = []
+    dep_fallback: list[FileTouch] = []
     for k, ft in sorted(touch_map.items(), key=lambda item: item[1].last_step, reverse=True):
         if k in exclude_keys:
             continue
@@ -1058,9 +1474,11 @@ def _select_file_touches(
             continue
         if not modified_only and ft.modified:
             continue
-        if not is_eligible_text_file(ft.path):
+        if not is_eligible_text_file(ft.path, allow_dep=ft.is_dep and not ft.via_cmd):
             continue
-        if ft.is_scratch:
+        if ft.is_dep:
+            dep_fallback.append(ft)
+        elif ft.is_scratch:
             scratch_fallback.append(ft)
         elif ft.via_cmd:
             cmd_ws.append(ft)
@@ -1069,12 +1487,14 @@ def _select_file_touches(
     chosen = (explicit_ws + cmd_ws)[:limit]
     if len(chosen) < limit and scratch_fallback:
         chosen.extend(scratch_fallback[: limit - len(chosen)])
+    if len(chosen) < limit and dep_fallback:
+        chosen.extend(dep_fallback[: limit - len(chosen)])
     return chosen
 
 
 def discover_brain_artifacts(segments: list[dict[str, Any]], touched_artifacts: dict[str, tuple[str, int]]) -> list[tuple[str, int]]:
     """Collect active Brain root markdown artifacts (task.md, plans, reports) without stealing source-code slots."""
-    candidates: dict[str, tuple[str, int, int]] = {}  # pkey -> (path, priority_tier, sort_score)
+    candidates: dict[str, tuple[str, int, int]] = {}
 
     def _prio(name_lower: str) -> int:
         if name_lower == "task.md":
@@ -1146,7 +1566,7 @@ def _locate_checkpoint_and_guard(full_path: Path, up_to_checkpoint_step: int | N
         for raw in fb:
             if not raw.strip():
                 continue
-            if b'"CHECKPOINT"' not in raw and (b"AGY-RECALL" not in raw and b"POST-COMPACT REHYDRATION" not in raw):
+            if b'"CHECKPOINT"' not in raw and b"AGY-RECALL" not in raw and b"POST-COMPACT REHYDRATION" not in raw:
                 if up_to_checkpoint_step is not None:
                     m = re.search(rb'"step_index"\s*:\s*(\d+)', raw[:128])
                     if m and int(m.group(1)) > up_to_checkpoint_step:
@@ -1165,12 +1585,141 @@ def _locate_checkpoint_and_guard(full_path: Path, up_to_checkpoint_step: int | N
                 cp_contents[step_idx] = str(obj.get("content") or "")
                 last_cp = step_idx
             elif stype == "SYSTEM_MESSAGE" and last_cp is not None:
-                if any(p in str(obj.get("content") or "") for p in MARKER_SCAN_PREFIXES):
+                if is_recall_system_msg(str(obj.get("content") or "")):
                     already_rehydrated_after.add(last_cp)
     if not checkpoints:
         return [], "", False
     target_cp = checkpoints[-1]
     return checkpoints, cp_contents.get(target_cp, ""), (target_cp in already_rehydrated_after)
+
+
+def _prefix_digest_up_to(full_path: Path, byte_limit: int) -> str | None:
+    try:
+        if byte_limit <= 0 or full_path.stat().st_size < byte_limit:
+            return None
+        h = hashlib.sha256()
+        rem = byte_limit
+        with open(full_path, "rb") as fb:
+            while rem > 0:
+                chunk = fb.read(min(65536, rem))
+                if not chunk:
+                    return None
+                h.update(chunk)
+                rem -= len(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+CAPTURE_FILENAME_RE = re.compile(r"^recall_capture_cp(\d+)\.json$")
+
+
+def _capture_sort_key(path: Path) -> tuple[int, float]:
+    m = CAPTURE_FILENAME_RE.match(path.name)
+    cp_num = int(m.group(1)) if m else -1
+    try:
+        mt = path.stat().st_mtime
+    except OSError:
+        mt = 0.0
+    return cp_num, mt
+
+
+def _capture_path_for_cp(full_path: Path, target_cp: int) -> Path:
+    return full_path.parent / f"recall_capture_cp{target_cp}.json"
+
+
+def _write_immutable_capture(full_path: Path, target_cp: int, capture_doc: dict[str, Any]) -> tuple[Path | None, str]:
+    """Atomically publish structured checkpoint capture and return (path, sha256)."""
+    raw = (json.dumps(capture_doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+    cap_path = _capture_path_for_cp(full_path, target_cp)
+    try:
+        tmp_path = cap_path.with_suffix(".json.tmp")
+        tmp_path.write_bytes(raw)
+        os.replace(tmp_path, cap_path)
+        # Keep only the latest MAX_KEPT_CAPTURES capture snapshots per session (ordered by checkpoint number, then mtime).
+        existing = sorted(
+            full_path.parent.glob("recall_capture_cp*.json"),
+            key=_capture_sort_key,
+            reverse=True,
+        )
+        for old_p in existing[MAX_KEPT_CAPTURES:]:
+            try:
+                old_p.unlink()
+            except OSError:
+                pass
+        return cap_path, digest
+    except OSError:
+        return None, digest
+
+
+def _load_verified_capture(cap_path: Path, expected_sha256: str | None = None) -> tuple[dict[str, Any], str]:
+    raw = cap_path.read_bytes()
+    actual = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 and actual != expected_sha256.strip().lower():
+        raise ValueError(
+            f"Capture digest mismatch for '{cap_path.name}': expected {expected_sha256[:12]}..., got {actual[:12]}..."
+        )
+    doc = json.loads(raw.decode("utf-8"))
+    if not isinstance(doc, dict) or doc.get("schema_version") != CAPTURE_SCHEMA_VERSION:
+        raise ValueError(f"Unsupported or corrupted capture schema in '{cap_path.name}'")
+    return doc, actual
+
+
+def _load_previous_capture_if_verified(
+    full_path: Path,
+    sealed_cache: dict[str, Any] | None,
+    target_cp: int,
+    cur_cid: str,
+    lineage_len: int,
+) -> dict[str, Any] | None:
+    """Verify prior immutable capture (preferred) or legacy sealed_cache before incremental reuse."""
+    if not isinstance(sealed_cache, dict):
+        return None
+    up_to = sealed_cache.get("up_to_step")
+    if not isinstance(up_to, int) or not (0 < up_to < target_cp):
+        return None
+    if sealed_cache.get("lineage_len") != lineage_len:
+        return None
+
+    cap_path_s = sealed_cache.get("capture_path")
+    cap_sha = sealed_cache.get("capture_sha256")
+    prefix_bytes = sealed_cache.get("prefix_bytes")
+    prefix_sha = sealed_cache.get("prefix_sha256")
+    if isinstance(cap_path_s, str) and isinstance(cap_sha, str) and cap_path_s:
+        cpath = Path(cap_path_s)
+        if cpath.is_file():
+            try:
+                doc, _ = _load_verified_capture(cpath, expected_sha256=cap_sha)
+                meta = doc.get("meta") or {}
+                if meta.get("conversation_id") != cur_cid:
+                    return None
+                if isinstance(prefix_bytes, int) and isinstance(prefix_sha, str):
+                    if _prefix_digest_up_to(full_path, prefix_bytes) != prefix_sha:
+                        return None
+                return {"kind": "capture", "up_to_step": up_to, "doc": doc}
+            except (OSError, ValueError, json.JSONDecodeError):
+                return None
+
+    # Fallback compatibility for legacy v3 recall_state.json sealed_cache (only if prefix intact or absent).
+    if "users" in sealed_cache and "episodes" in sealed_cache:
+        return {"kind": "legacy", "up_to_step": up_to, "cache": sealed_cache}
+    return None
+
+
+def _disambiguate_episode_names(episodes: list[EpisodeSummary], seen_basenames: dict[str, dict[str, str]]) -> None:
+    """Retroactively upgrade colliding basenames (e.g. two index.js) to parent/basename across all episodes."""
+    colliding_map: dict[str, str] = {}
+    for base_lower, pkey_to_path in seen_basenames.items():
+        if len(pkey_to_path) > 1:
+            # First recorded path might have been added as bare basename before collision occurred.
+            first_path = next(iter(pkey_to_path.values()))
+            colliding_map[os.path.basename(first_path)] = short_display_name(first_path, include_parent=True)
+    if not colliding_map:
+        return
+    for ep in episodes:
+        ep.mod_files = [colliding_map.get(f, f) for f in ep.mod_files]
+        ep.ref_files = [colliding_map.get(f, f) for f in ep.ref_files]
 
 
 def build_rehydration(
@@ -1179,6 +1728,8 @@ def build_rehydration(
     ancestors: list[dict[str, Any]] | None = None,
     workspace_paths: list[str] | None = None,
     sealed_cache: dict[str, Any] | None = None,
+    profile: str | None = None,
+    write_capture: bool = True,
 ) -> tuple[str, dict[str, Any]] | None:
     checkpoints, target_cp_content, is_already_done = _locate_checkpoint_and_guard(full_path, up_to_checkpoint_step)
     if not checkpoints:
@@ -1186,6 +1737,9 @@ def build_rehydration(
     target_cp = checkpoints[-1]
     if up_to_checkpoint_step is None and is_already_done:
         return None
+
+    active_profile = resolve_profile(profile)
+    pcfg = PROFILE_CONFIGS[active_profile]
 
     cur_cid = infer_cid_from_transcript_path(full_path)
     cur_first_info = read_first_step_info(full_path)
@@ -1197,62 +1751,104 @@ def build_rehydration(
     ]
     ws_dirs = _resolve_workspace_dirs(full_path, workspace_paths)
     native_cp_users = parse_native_checkpoint_users(target_cp_content)
+    is_subagent = ("# Parent Agent Messages" in target_cp_content) or detect_subagent_transcript(full_path)
 
-    # Incremental multi-checkpoint reuse: if sealed_cache covers steps <= sealed_step (< target_cp - 40),
-    # load pre-computed early user messages and Episode summaries without re-parsing early JSONL lines.
+    # Lossless multi-checkpoint reuse via verified immutable capture (or safe legacy fallback).
     sealed_step = -1
     user_messages: list[tuple[int, str, bool]] = []  # (step_idx, text, is_fork_ancestor)
+    decisions: list[dict[str, Any]] = []
     episodes: list[EpisodeSummary] = []
     file_touches: dict[str, FileTouch] = {}
     skill_touches: dict[str, tuple[str, int]] = {}
     artifact_touches: dict[str, tuple[str, int]] = {}
     subagents: dict[str, SubagentRecord] = {}
+    prior_tool_arcs: list[tuple[int, int, str, str, str]] = []
 
-    if (
-        isinstance(sealed_cache, dict)
-        and isinstance(sealed_cache.get("up_to_step"), int)
-        and 0 < sealed_cache["up_to_step"] < target_cp
-        and sealed_cache.get("lineage_len") == len(segments)
-    ):
-        sealed_step = int(sealed_cache["up_to_step"])
-        for u_item in sealed_cache.get("users") or []:
-            if isinstance(u_item, list) and len(u_item) == 3:
-                user_messages.append((int(u_item[0]), str(u_item[1]), bool(u_item[2])))
-        for ep_d in sealed_cache.get("episodes") or []:
-            if isinstance(ep_d, dict):
-                episodes.append(EpisodeSummary.from_dict(ep_d))
-        for ft_d in sealed_cache.get("files") or []:
-            if isinstance(ft_d, dict) and ft_d.get("path"):
-                ft_obj = FileTouch.from_dict(ft_d)
-                file_touches[norm_path_key(ft_obj.path)] = ft_obj
-        for sk_item in sealed_cache.get("skills") or []:
-            if isinstance(sk_item, list) and len(sk_item) == 2:
-                sp, st = str(sk_item[0]), int(sk_item[1])
-                skill_touches[norm_path_key(sp)] = (sp, st)
-        for ar_item in sealed_cache.get("artifacts") or []:
-            if isinstance(ar_item, list) and len(ar_item) == 2:
-                ap, st = str(ar_item[0]), int(ar_item[1])
-                artifact_touches[norm_path_key(ap)] = (ap, st)
-        for sb_d in sealed_cache.get("subagents") or []:
-            if isinstance(sb_d, dict) and sb_d.get("cid"):
-                sb_obj = SubagentRecord.from_dict(sb_d)
-                subagents[sb_obj.cid] = sb_obj
+    prior = _load_previous_capture_if_verified(full_path, sealed_cache, target_cp, cur_cid, len(segments))
+    if prior is not None:
+        sealed_step = int(prior["up_to_step"])
+        if prior["kind"] == "capture":
+            pdoc = prior["doc"]
+            for u in pdoc.get("user_requests") or []:
+                if isinstance(u, dict) and isinstance(u.get("step"), int):
+                    user_messages.append((int(u["step"]), str(u.get("text") or ""), bool(u.get("is_ancestor"))))
+            for dec in pdoc.get("decisions") or []:
+                if isinstance(dec, dict):
+                    decisions.append(dict(dec))
+            for ep_d in pdoc.get("episodes") or []:
+                if isinstance(ep_d, dict):
+                    episodes.append(EpisodeSummary.from_dict(ep_d))
+            for ft_d in pdoc.get("files") or []:
+                if isinstance(ft_d, dict) and ft_d.get("path"):
+                    ft_obj = FileTouch.from_dict(ft_d)
+                    file_touches[norm_path_key(ft_obj.path)] = ft_obj
+            for sk_d in pdoc.get("skills") or []:
+                if isinstance(sk_d, dict) and sk_d.get("path"):
+                    sp, st = str(sk_d["path"]), int(sk_d.get("last_step", 0))
+                    skill_touches[norm_path_key(sp)] = (sp, st)
+            for ar_d in pdoc.get("artifacts") or []:
+                if isinstance(ar_d, dict) and ar_d.get("path"):
+                    ap, st = str(ar_d["path"]), int(ar_d.get("last_step", 0))
+                    artifact_touches[norm_path_key(ap)] = (ap, st)
+            for sb_d in pdoc.get("subagents") or []:
+                if isinstance(sb_d, dict) and sb_d.get("cid"):
+                    sb_obj = SubagentRecord.from_dict(sb_d)
+                    subagents[sb_obj.cid] = sb_obj
+        else:
+            sc = prior["cache"]
+            for u_item in sc.get("users") or []:
+                if isinstance(u_item, list) and len(u_item) == 3:
+                    user_messages.append((int(u_item[0]), str(u_item[1]), bool(u_item[2])))
+            for ep_d in sc.get("episodes") or []:
+                if isinstance(ep_d, dict):
+                    episodes.append(EpisodeSummary.from_dict(ep_d))
+            for ft_d in sc.get("files") or []:
+                if isinstance(ft_d, dict) and ft_d.get("path"):
+                    ft_obj = FileTouch.from_dict(ft_d)
+                    file_touches[norm_path_key(ft_obj.path)] = ft_obj
+            for sk_item in sc.get("skills") or []:
+                if isinstance(sk_item, list) and len(sk_item) == 2:
+                    sp, st = str(sk_item[0]), int(sk_item[1])
+                    skill_touches[norm_path_key(sp)] = (sp, st)
+            for ar_item in sc.get("artifacts") or []:
+                if isinstance(ar_item, list) and len(ar_item) == 2:
+                    ap, st = str(ar_item[0]), int(ar_item[1])
+                    artifact_touches[norm_path_key(ap)] = (ap, st)
+            for sb_d in sc.get("subagents") or []:
+                if isinstance(sb_d, dict) and sb_d.get("cid"):
+                    sb_obj = SubagentRecord.from_dict(sb_d)
+                    subagents[sb_obj.cid] = sb_obj
 
-    dialogue_raw: list[tuple[int, str, str]] = []
+    dialogue_raw: list[tuple[int, str, str, str]] = []  # (step_idx, role, rendered_entry, raw_text)
     pending_subagent_spawns: list[tuple[int, str, str, str]] = []
+    pending_ask_questions: list[tuple[int, str]] = []
     pending_tools: list[str] = []
-    recent_tool_arcs: list[tuple[int, int, str, str, str]] = []  # (call_step, res_step, call_sig, status, content)
+    recent_tool_arcs: list[tuple[int, int, str, str, str]] = list(prior_tool_arcs)
     last_call_step = -1
     last_call_sig = ""
     last_tool_calls_meta: list[str] = []
+    parent_brief_captured = any(True for _ in user_messages) if is_subagent else False
 
     cur_ep: EpisodeSummary | None = None
     next_ep_id = (episodes[-1].ep_id + 1) if episodes else 1
+    seen_basenames: dict[str, dict[str, str]] = {}
+    prefix_bytes_at_cp = 0
 
-    def _ensure_ep(step_s: int) -> EpisodeSummary:
+    def _ep_file_label(path_str: str) -> str:
+        base = os.path.basename(path_str)
+        pkey = norm_path_key(path_str)
+        s = seen_basenames.setdefault(base.lower(), {})
+        s[pkey] = path_str
+        return short_display_name(path_str, include_parent=(len(s) > 1))
+
+    def _ensure_ep(step_s: int, default_title: str = '"[Post-Checkpoint Continuation]"') -> EpisodeSummary:
         nonlocal cur_ep, next_ep_id
         if cur_ep is None:
-            cur_ep = EpisodeSummary(next_ep_id, step_s, step_s, '"[Post-Checkpoint Continuation]"', 55)
+            cur_ep = EpisodeSummary(next_ep_id, step_s, step_s, default_title, 55)
+            next_ep_id += 1
+        elif is_subagent and (step_s - cur_ep.start_step) >= 20:
+            _flush_ep(step_s - 1)
+            cur_ep = EpisodeSummary(next_ep_id, step_s, step_s, f'"[Worker Phase · Steps {step_s}+]"', 55)
             next_ep_id += 1
         cur_ep.end_step = max(cur_ep.end_step, step_s)
         return cur_ep
@@ -1277,19 +1873,22 @@ def build_rehydration(
             _flush_ep(seg_min - 1)
             fork_banner = f"--- [/fork branch {str(segments[seg_idx - 1]['cid'])[:8]} -> {str(seg['cid'])[:8]} @ step {seg['min_step']}] ---"
             user_messages.append((int(seg["min_step"]), fork_banner, True))
-            dialogue_raw.append((int(seg["min_step"]), "fork", fork_banner))
+            dialogue_raw.append((int(seg["min_step"]), "fork", fork_banner, fork_banner))
             episodes.append(EpisodeSummary(next_ep_id, int(seg["min_step"]), int(seg["min_step"]), "", 60, fork_note=fork_banner))
             next_ep_id += 1
 
-        with open(seg_path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if not line.strip():
+        with open(seg_path, "rb") as fb:
+            for raw_line in fb:
+                if not raw_line.strip():
                     continue
+                line = raw_line.decode("utf-8", errors="replace")
                 try:
                     obj = json.loads(line)
                 except json.JSONDecodeError:
                     continue
                 step_idx = obj.get("step_index", -1)
+                if is_last_seg and step_idx <= seg_max:
+                    prefix_bytes_at_cp = fb.tell()
                 if step_idx < seg_min:
                     continue
                 if step_idx > seg_max:
@@ -1303,7 +1902,7 @@ def build_rehydration(
                         cur_ep = EpisodeSummary(next_ep_id, step_idx, step_idx, f'"{title_snip}"', 50)
                         next_ep_id += 1
                         user_messages.append((step_idx, utext, is_ancestor_seg))
-                        dialogue_raw.append((step_idx, "user", f"[Step {step_idx} | User]:\n{utext}"))
+                        dialogue_raw.append((step_idx, "user", f"[Step {step_idx} | User]:\n{utext}", utext))
                     pending_tools.clear()
                     last_tool_calls_meta.clear()
                 elif stype == "PLANNER_RESPONSE":
@@ -1325,6 +1924,26 @@ def build_rehydration(
                                 pending_subagent_spawns.append((step_idx, role, stp, phead))
                                 if cur_ep is not None:
                                     cur_ep.importance += 15
+                            elif tname == "swarm":
+                                act = str(args.get("action") or "")
+                                if act == "add":
+                                    wname = str(args.get("name") or "worker")
+                                    wbrief = norm_ws_text(str(args.get("brief") or ""))[:140]
+                                    subagents[f"swarm:{wname}"] = SubagentRecord(
+                                        cid=f"swarm:{wname}", role=wname, subagent_type="swarm-worker",
+                                        spawn_step=step_idx, last_step=step_idx,
+                                        status=f"Added @ step {step_idx}", prompt_head=wbrief,
+                                    )
+                                    if cur_ep is not None:
+                                        cur_ep.importance += 15
+                                        cur_ep.subagents.append(f"swarm:{wname}")
+                            elif tname == "ask_question":
+                                qs = args.get("questions") or []
+                                q_texts = [norm_ws_text(str(q.get("question") or "")) for q in qs if isinstance(q, dict) and q.get("question")]
+                                if q_texts:
+                                    pending_ask_questions.append((step_idx, " | ".join(q_texts)[:240]))
+                                    if cur_ep is not None:
+                                        cur_ep.importance += 20
                             elif tname == "send_message":
                                 rec = str(args.get("Recipient") or "").strip()
                                 if rec in subagents:
@@ -1346,6 +1965,7 @@ def build_rehydration(
                                             last_step=step_idx,
                                             is_scratch=is_scratch_path(cpath),
                                             via_cmd=True,
+                                            is_dep=is_dep_path(cpath),
                                         )
                             fpath = args.get("Path")
                             if isinstance(fpath, str):
@@ -1353,7 +1973,7 @@ def build_rehydration(
                             if isinstance(fpath, str) and is_abs_file_path(fpath):
                                 norm_fpath = os.path.normpath(fpath) if os.name == "nt" else fpath
                                 pkey = norm_path_key(norm_fpath)
-                                bname = os.path.basename(norm_fpath)
+                                flabel = _ep_file_label(norm_fpath)
                                 if is_brain_root_artifact(norm_fpath):
                                     artifact_touches[pkey] = (norm_fpath, step_idx)
                                     if cur_ep is not None:
@@ -1367,6 +1987,7 @@ def build_rehydration(
                                             path=norm_fpath,
                                             last_step=step_idx,
                                             is_scratch=is_scratch_path(norm_fpath),
+                                            is_dep=is_dep_path(norm_fpath),
                                         )
                                         file_touches[pkey] = ft
                                     ft.path = norm_fpath
@@ -1376,16 +1997,15 @@ def build_rehydration(
                                         ft.modified = True
                                         if cur_ep is not None:
                                             cur_ep.importance += 25
-                                            if bname not in cur_ep.mod_files:
-                                                cur_ep.mod_files.append(bname)
+                                            if flabel not in cur_ep.mod_files:
+                                                cur_ep.mod_files.append(flabel)
                                         anchor_src = str(args.get("Replacement") or args.get("Target") or "")
-                                        for aln in anchor_src.splitlines():
-                                            if len(aln.strip()) >= 8:
-                                                ft.edit_anchors.append(aln.strip()[:120])
-                                                break
+                                        best_a = select_best_edit_anchor(anchor_src)
+                                        if best_a:
+                                            ft.edit_anchors.append(best_a)
                                     elif tname == "read_file":
-                                        if cur_ep is not None and bname not in cur_ep.ref_files and bname not in cur_ep.mod_files:
-                                            cur_ep.ref_files.append(bname)
+                                        if cur_ep is not None and flabel not in cur_ep.ref_files and flabel not in cur_ep.mod_files:
+                                            cur_ep.ref_files.append(flabel)
                                         sl = _parse_pos_int(args.get("StartLine"))
                                         el = _parse_pos_int(args.get("EndLine"))
                                         if sl is not None or el is not None:
@@ -1402,7 +2022,9 @@ def build_rehydration(
                                 joined_tools += f" (+{len(pending_tools) - 6} steps)"
                             tool_prefix = f"  (Tools run: {joined_tools})\n"
                             pending_tools.clear()
-                        dialogue_raw.append((step_idx, "assistant", f"[Step {step_idx} | Assistant]:\n{tool_prefix}{mcontent}"))
+                        dialogue_raw.append(
+                            (step_idx, "assistant", f"[Step {step_idx} | Assistant]:\n{tool_prefix}{mcontent}", mcontent)
+                        )
                 elif stype == "GENERIC":
                     _ensure_ep(step_idx)
                     gcontent = str(obj.get("content") or "")
@@ -1410,6 +2032,16 @@ def build_rehydration(
                     if status_str == "ERROR" and cur_ep is not None:
                         cur_ep.importance += 20
                         cur_ep.error_steps.append(step_idx)
+                    if pending_ask_questions and last_tool_calls_meta and "ask_question" in last_tool_calls_meta:
+                        q_step, q_text = pending_ask_questions.pop(0)
+                        cleaned_ans, _ = _clean_tool_output(gcontent, 800)
+                        if cleaned_ans:
+                            decisions.append({
+                                "call_step": q_step,
+                                "res_step": step_idx,
+                                "question": q_text,
+                                "answer": cleaned_ans,
+                            })
                     if pending_subagent_spawns and '"conversationId"' in gcontent:
                         m_sub = SUBAGENT_CREATED_RE.search(gcontent)
                         if m_sub:
@@ -1428,49 +2060,195 @@ def build_rehydration(
                             recent_tool_arcs.append((last_call_step, step_idx, last_call_sig, status_str, gcontent))
                 elif stype == "SYSTEM_MESSAGE":
                     scontent = str(obj.get("content") or "")
-                    if any(p in scontent for p in (*MARKER_SCAN_PREFIXES, *NUDGE_SCAN_PREFIXES)):
+                    if is_recall_system_msg(scontent) or is_nudge_system_msg(scontent):
                         continue
                     m_msg = SUBAGENT_MSG_RE.search(scontent)
                     if m_msg:
                         sender_id = m_msg.group(1).strip()
                         reply_body = m_msg.group(2).strip()
                         reply_body = re.sub(r"\s*</SYSTEM_MESSAGE>\s*\Z", "", reply_body).strip()
-                        rec = subagents.get(sender_id)
-                        if rec is None:
-                            rec = SubagentRecord(
-                                cid=sender_id, role="subagent", subagent_type="agent",
-                                spawn_step=step_idx, last_step=step_idx,
+                        if is_subagent and not parent_brief_captured and step_idx <= 4:
+                            parent_brief_captured = True
+                            _flush_ep(step_idx - 1)
+                            title_snip = norm_ws_text(reply_body)[:72]
+                            cur_ep = EpisodeSummary(next_ep_id, step_idx, step_idx, f'"{title_snip}"', 70)
+                            next_ep_id += 1
+                            user_messages.append((step_idx, f"[Parent Agent Brief] {reply_body}", is_ancestor_seg))
+                            dialogue_raw.append(
+                                (step_idx, "user", f"[Step {step_idx} | Parent Agent]:\n{reply_body}", reply_body)
                             )
-                            subagents[sender_id] = rec
-                        rec.last_step = step_idx
-                        rec.status = f"Completed/Replied @ step {step_idx}"
-                        rec.reply_excerpt = reply_body
+                        else:
+                            rec = subagents.get(sender_id)
+                            if rec is None:
+                                rec = SubagentRecord(
+                                    cid=sender_id, role="subagent", subagent_type="agent",
+                                    spawn_step=step_idx, last_step=step_idx,
+                                )
+                                subagents[sender_id] = rec
+                            rec.last_step = step_idx
+                            rec.status = f"Completed/Replied @ step {step_idx}"
+                            rec.reply_excerpt = reply_body
+                    elif is_subagent and not parent_brief_captured and step_idx <= 4:
+                        body_clean = strip_system_wrapper(scontent)
+                        body_clean = re.sub(r"\s*</SYSTEM_MESSAGE>\s*\Z", "", body_clean).strip()
+                        if body_clean:
+                            parent_brief_captured = True
+                            _flush_ep(step_idx - 1)
+                            title_snip = norm_ws_text(body_clean)[:72]
+                            cur_ep = EpisodeSummary(next_ep_id, step_idx, step_idx, f'"{title_snip}"', 70)
+                            next_ep_id += 1
+                            user_messages.append((step_idx, f"[Parent Agent Brief] {body_clean}", is_ancestor_seg))
+                            dialogue_raw.append(
+                                (step_idx, "user", f"[Step {step_idx} | Parent Agent]:\n{body_clean}", body_clean)
+                            )
 
     _flush_ep(target_cp - 1)
+    _disambiguate_episode_names(episodes, seen_basenames)
     if pending_tools:
-        dialogue_raw.append((target_cp - 1, "tools", f"[Pre-Compaction In-Progress Tools]: {' -> '.join(pending_tools[:6])}"))
+        tline = f"[Pre-Compaction In-Progress Tools]: {' -> '.join(pending_tools[:6])}"
+        dialogue_raw.append((target_cp - 1, "tools", tline, tline))
 
-    # Section 1: Delta-Deduplicated User Request Timeline (complementing native # User Requests)
+    # Build immutable structured checkpoint capture BEFORE formatting model view (LoopX Capture-First rule).
+    file_meta_cache: dict[str, dict[str, Any]] = {}
+    capture_files: list[dict[str, Any]] = []
+    for fkey, ft in sorted(file_touches.items(), key=lambda kv: (kv[1].modified, kv[1].last_step), reverse=True):
+        meta = inspect_file_meta(ft) if is_eligible_text_file(ft.path, allow_dep=ft.is_dep and not ft.via_cmd) else None
+        if meta is not None:
+            file_meta_cache[fkey] = meta
+        rec_f = ft.to_dict()
+        if meta is not None:
+            rec_f["total_lines"] = meta["total_lines"]
+            rec_f["bytes"] = meta["bytes"]
+            rec_f["sha256"] = meta["sha256"]
+            rec_f["read_ranges"] = [list(r) for r in meta["read_ranges"]]
+            rec_f["unread_ranges"] = [list(r) for r in meta["unread_ranges"]]
+        capture_files.append(rec_f)
+
+    brain_arts = discover_brain_artifacts(segments, artifact_touches)
+    sorted_skills = sorted(skill_touches.values(), key=lambda x: x[1], reverse=True)
+
+    capture_artifacts: list[dict[str, Any]] = []
+    for apath, astep in brain_arts:
+        try:
+            raw_a = Path(apath).read_bytes()
+            capture_artifacts.append({
+                "path": apath, "last_step": astep, "bytes": len(raw_a),
+                "sha256": hashlib.sha256(raw_a).hexdigest()[:12],
+            })
+        except OSError:
+            continue
+
+    capture_skills: list[dict[str, Any]] = []
+    seen_cap_skills: set[str] = set()
+    for spath, sstep in sorted_skills:
+        if not is_eligible_text_file(spath):
+            continue
+        try:
+            raw_b = Path(spath).read_bytes()
+            raw_s = raw_b.decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        sid, ssha = extract_skill_identity(spath, raw_s)
+        if sid in seen_cap_skills or ssha in seen_cap_skills:
+            continue
+        seen_cap_skills.add(sid)
+        seen_cap_skills.add(ssha)
+        capture_skills.append({
+            "path": spath, "skill_id": sid, "last_step": sstep, "bytes": len(raw_b),
+            "sha256": ssha[:12], "outline": extract_markdown_outline(raw_s),
+        })
+
+    capture_tool_arcs: list[dict[str, Any]] = []
+    for cstep, gstep, csig, gstatus, gtext in recent_tool_arcs[-8:]:
+        cleaned_arc, ec = _clean_tool_output(gtext, 8_000)
+        capture_tool_arcs.append({
+            "call_step": cstep, "res_step": gstep, "sig": csig,
+            "status": gstatus, "exit_code": ec, "output": cleaned_arc,
+        })
+
+    prefix_sha = _prefix_digest_up_to(full_path, prefix_bytes_at_cp) if prefix_bytes_at_cp > 0 else None
+    capture_doc: dict[str, Any] = {
+        "schema_version": CAPTURE_SCHEMA_VERSION,
+        "meta": {
+            "conversation_id": cur_cid,
+            "checkpoint": target_cp,
+            "is_subagent": is_subagent,
+            "profile": active_profile,
+            "fork_lineage": segments,
+            "transcript_path": str(full_path),
+            "transcript_prefix_bytes": prefix_bytes_at_cp,
+            "transcript_prefix_sha256": prefix_sha,
+            "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        },
+        "user_requests": [
+            {
+                "index": idx + 1, "step": s, "is_ancestor": is_anc,
+                "native_covered": is_covered_by_native_cp(txt, native_cp_users),
+                "text": txt,
+            }
+            for idx, (s, txt, is_anc) in enumerate(user_messages)
+        ],
+        "decisions": decisions[-12:],
+        "subagents": [sb.to_dict() for sb in sorted(subagents.values(), key=lambda r: r.last_step, reverse=True)],
+        "tool_arcs": capture_tool_arcs,
+        "files": capture_files,
+        "artifacts": capture_artifacts,
+        "skills": capture_skills,
+        "episodes": [ep.to_dict() for ep in episodes],
+    }
+
+    cap_path: Path | None = None
+    cap_sha = hashlib.sha256(
+        (json.dumps(capture_doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    ).hexdigest()
+    if write_capture:
+        cap_path, cap_sha = _write_immutable_capture(full_path, target_cp, capture_doc)
+
+    # Pre-compute Section 4 kept_turns FIRST so Section 1 can apply same-response exact dedup (context_ref)!
+    recent_verbatim_cap = int(pcfg["recent_verbatim_turns"])
+    dialogue_budget = int(pcfg["dialogue_total_bytes"])
+    kept_turns: list[str] = []
+    verbatim_user_steps_in_sec4: set[int] = set()
+    used_turns_b = 0
+    for rev_idx, (s_idx, role, entry, raw_t) in enumerate(reversed(dialogue_raw)):
+        is_recent = rev_idx < recent_verbatim_cap
+        if is_recent or role in ("user", "fork", "tools"):
+            cap_b = RECENT_TURN_MAX_BYTES if is_recent else 1_100
+            clipped = clip_utf8_head_tail(entry, cap_b, 0.72, "...[turn clipped]...")
+        else:
+            clipped = clip_utf8_head_tail(entry, OLDER_TURN_MAX_BYTES, 0.68, "...[earlier report condensed]...")
+        c_bytes = utf8_len(clipped) + 2
+        if used_turns_b + c_bytes > dialogue_budget and kept_turns:
+            break
+        kept_turns.append(clipped)
+        if role == "user" and "...[turn clipped]..." not in clipped and utf8_len(raw_t) >= IN_VIEW_DEDUP_MIN_BYTES:
+            verbatim_user_steps_in_sec4.add(s_idx)
+        used_turns_b += c_bytes
+    kept_turns.reverse()
+
+    # Section 1: Delta + Same-Response Deduplicated User Request (or Parent Assignment) Timeline
     real_user_indices = [idx for idx, (_, t, _) in enumerate(user_messages) if not t.startswith("--- [/fork branch ")]
     first_real_idx = real_user_indices[0] if real_user_indices else -1
     last_real_idx = real_user_indices[-1] if real_user_indices else -1
 
     real_user_count = 0
     user_lines: list[str] = []
-    omitted_native_span: list[tuple[int, int]] = []  # (prompt_num, step_idx)
+    omitted_native_span: list[tuple[int, int]] = []
+    in_view_dedup_count = 0
 
     def _flush_native_span() -> None:
         if not omitted_native_span:
             return
+        native_hdr = "# Parent Agent Messages" if is_subagent else "# User Requests"
         if len(omitted_native_span) == 1:
             pnum, sidx = omitted_native_span[0]
-            user_lines.append(f"- [#{pnum} @ step {sidx}]: *(verbatim in native `# User Requests` above)*")
+            user_lines.append(f"- [#{pnum} @ step {sidx}]: *(verbatim in native `{native_hdr}` above)*")
         else:
             p1, s1 = omitted_native_span[0]
             p2, s2 = omitted_native_span[-1]
             user_lines.append(
                 f"- [Prompts #{p1}..#{p2} @ steps {s1}..{s2}]: "
-                f"*({len(omitted_native_span)} requests already preserved verbatim in native `# User Requests` above)*"
+                f"*({len(omitted_native_span)} requests already preserved verbatim in native `{native_hdr}` above)*"
             )
         omitted_native_span.clear()
 
@@ -1483,11 +2261,18 @@ def build_rehydration(
         must_keep = is_anc or (idx == first_real_idx) or (idx == last_real_idx)
         if not must_keep and is_covered_by_native_cp(txt, native_cp_users):
             omitted_native_span.append((real_user_count, s))
+        elif s in verbatim_user_steps_in_sec4 and not is_anc and idx != first_real_idx:
+            # Same-response exact reference (LoopX context_ref): avoid repeating long prompt verbatim twice.
+            _flush_native_span()
+            in_view_dedup_count += 1
+            head_hint = norm_ws_text(txt)[:72]
+            user_lines.append(f'- [#{real_user_count} @ step {s}]: "{head_hint}..." *(verbatim in §4 Dialogue @ Step {s})*')
         else:
             _flush_native_span()
             user_lines.append(f"- [#{real_user_count} @ step {s}]: {txt}")
     _flush_native_span()
 
+    sec1_title = "Parent Agent Assignment & Timeline" if is_subagent else "User Request Timeline"
     all_user_block = "\n".join(user_lines) if user_lines else "- *(No user prompts recorded before checkpoint)*"
     if utf8_len(all_user_block) > BUDGET_ALL_USER_BYTES and len(user_lines) > 6:
         head_part = "\n".join(user_lines[:4])
@@ -1503,21 +2288,32 @@ def build_rehydration(
             tail_lines.append(ul)
             used_b += ul_b
         tail_lines.reverse()
-        all_user_block = f"{head_part}\n- [... middle prompts condensed for byte budget ...]\n" + "\n".join(tail_lines)
+        all_user_block = f"{head_part}\n- [... middle prompts condensed; use `--select /user_requests` for full list ...]\n" + "\n".join(tail_lines)
+
+    # Optional Decisions sub-block (ask_question outcomes)
+    decision_lines: list[str] = []
+    used_dec_b = 0
+    for dec in decisions[-MAX_DECISIONS:]:
+        dline = f"- [Step {dec['call_step']}->{dec['res_step']}] Q: {dec['question']} -> A: {norm_ws_text(dec['answer'])[:260]}"
+        db = utf8_len(dline) + 1
+        if used_dec_b + db > BUDGET_DECISION_BYTES:
+            break
+        decision_lines.append(dline)
+        used_dec_b += db
 
     # Section 2A: Active Subagents & Returned Conclusions
     subagent_blocks: list[str] = []
     used_sub_b = 0
     sorted_subs = sorted(subagents.values(), key=lambda r: r.last_step, reverse=True)[:MAX_SUBAGENTS]
-    for srec in sorted_subs:
+    for sub_idx, srec in enumerate(sorted_subs):
         rem_b = BUDGET_SUBAGENT_BYTES - used_sub_b
         if rem_b < 280:
             break
         cap_b = min(BUDGET_SINGLE_SUBAGENT_BYTES, rem_b - 100)
         body = srec.reply_excerpt if srec.reply_excerpt else f"Task brief: {srec.prompt_head}"
-        clipped_body = clip_utf8_head_tail(body, cap_b, 0.65, "... [subagent report middle omitted] ...")
+        clipped_body = clip_utf8_head_tail(body, cap_b, 0.65, "... [subagent report middle omitted; use `--select /subagents/{idx}`] ...".replace("{idx}", str(sub_idx)))
         blk = (
-            f"#### [Subagent `{srec.cid}` | {srec.role} ({srec.subagent_type}) | {srec.status}]\n"
+            f"#### [Subagent `{srec.cid}` | {srec.role} ({srec.subagent_type}) | {srec.status} | ref `/subagents/{sub_idx}`]\n"
             f"{clipped_body}"
         )
         subagent_blocks.append(blk)
@@ -1526,7 +2322,7 @@ def build_rehydration(
     # Section 2B: Immediate Pre-Compaction Closed Tool Arcs (call signature + exit code + output)
     tool_snap_blocks: list[str] = []
     used_snap_b = 0
-    for cstep, gstep, csig, gstatus, gtext in reversed(recent_tool_arcs[-3:]):
+    for arc_idx, (cstep, gstep, csig, gstatus, gtext) in enumerate(reversed(recent_tool_arcs[-3:])):
         rem_b = BUDGET_TOOL_SNAPSHOT_BYTES - used_snap_b
         if rem_b < 320:
             break
@@ -1540,49 +2336,118 @@ def build_rehydration(
             st_tag = f" ({', '.join(st_parts)})" if st_parts else ""
             step_span = f"{cstep}->{gstep}" if cstep >= 0 else str(gstep)
             sig_note = f" `{csig}`" if csig else ""
-            blk = f"#### [Tool Arc @ steps {step_span}{st_tag}]{sig_note}\n```\n{cleaned}\n```"
+            blk = f"#### [Tool Arc @ steps {step_span}{st_tag}]{sig_note}\n{wrap_code_block(cleaned)}"
             tool_snap_blocks.append(blk)
             used_snap_b += utf8_len(blk) + 2
     tool_snap_blocks.reverse()
 
-    # Section 2C: Range-Aware Active Workspace Files (workspace explicit > bash -lc sniffed > scratch/)
+    # Section 2C: Range-Aware Active Workspace Files + Unread File Coverage Map (LoopX Progressive + Shrink Guard)
     exclude_non_code = set(skill_touches.keys()) | set(artifact_touches.keys())
-    mod_touches = _select_file_touches(file_touches, exclude_non_code, MAX_MODIFIED_FILES, modified_only=True)
+    mod_touches = _select_file_touches(file_touches, exclude_non_code, int(pcfg["max_mod_files"]), modified_only=True)
     used_file_keys = exclude_non_code | {norm_path_key(ft.path) for ft in mod_touches}
-    ref_touches = _select_file_touches(file_touches, used_file_keys, MAX_REFERENCED_FILES, modified_only=False)
+    ref_candidates = _select_file_touches(file_touches, used_file_keys, max(8, int(pcfg["max_ref_files"]) + 4), modified_only=False)
+
+    inline_refs: list[FileTouch] = []
+    indexed_ref_lines: list[str] = []
+    files_budget = int(pcfg["files_total_bytes"])
+    single_file_cap = int(pcfg["single_file_bytes"])
+
+    for ft in ref_candidates:
+        fkey = norm_path_key(ft.path)
+        meta = file_meta_cache.get(fkey) or inspect_file_meta(ft)
+        if meta is None:
+            continue
+        file_meta_cache[fkey] = meta
+        is_large_ref = (meta["total_lines"] > LARGE_REF_FILE_LINES) or (meta["bytes"] > LARGE_REF_FILE_BYTES)
+        should_index = (
+            bool(pcfg["index_all_ref_files"])
+            or (bool(pcfg["index_large_ref_files"]) and is_large_ref)
+            or len(inline_refs) >= int(pcfg["max_ref_files"])
+        )
+        if should_index:
+            read_s = format_intervals(meta["read_ranges"])
+            unread_s = format_intervals(meta["unread_ranges"])
+            dep_tag = " · dep" if ft.is_dep else (" · cmd" if ft.via_cmd else "")
+            indexed_ref_lines.append(
+                f"- [Ref{dep_tag} @ step {ft.last_step} | {meta['total_lines']} lines | sha256:{meta['sha256']}] "
+                f"`{ft.path}` | read: [{read_s}] | unread: [{unread_s}]"
+            )
+        else:
+            inline_refs.append(ft)
+
+    # Also add any remaining touched files not already shown inline into the Coverage Map (up to budget).
+    shown_keys = {norm_path_key(ft.path) for ft in (*mod_touches, *inline_refs)} | {
+        norm_path_key(ft.path) for ft in ref_candidates
+    }
+    for fkey, ft in sorted(file_touches.items(), key=lambda kv: kv[1].last_step, reverse=True):
+        if fkey in exclude_non_code or fkey in shown_keys:
+            continue
+        meta = file_meta_cache.get(fkey)
+        if meta is None:
+            continue
+        role_t = "Mod" if ft.modified else "Ref"
+        read_s = format_intervals(meta["read_ranges"])
+        unread_s = format_intervals(meta["unread_ranges"])
+        indexed_ref_lines.append(
+            f"- [{role_t} @ step {ft.last_step} | {meta['total_lines']} lines | sha256:{meta['sha256']}] "
+            f"`{ft.path}` | read: [{read_s}] | unread: [{unread_s}]"
+        )
+        if len(indexed_ref_lines) >= 16:
+            break
 
     file_blocks: list[str] = []
     used_files_b = 0
-    for role_label, items in (("Modified", mod_touches), ("Referenced", ref_touches)):
+    for role_label, items in (("Modified", mod_touches), ("Referenced", inline_refs)):
         for ft in items:
-            rem_b = BUDGET_FILES_TOTAL_BYTES - used_files_b
+            rem_b = files_budget - used_files_b
             if rem_b < 800:
-                break
-            excerpt = read_file_smart(ft, min(BUDGET_SINGLE_FILE_BYTES, rem_b - 120))
-            if excerpt:
-                via_tag = " via cmd" if ft.via_cmd else ""
-                blk = f"### [{role_label}{via_tag} @ step {ft.last_step}] `{ft.path}`\n```\n{excerpt}\n```"
+                meta = file_meta_cache.get(norm_path_key(ft.path))
+                if meta is not None:
+                    indexed_ref_lines.append(
+                        f"- [{role_label[:3]} @ step {ft.last_step} | {meta['total_lines']} lines | sha256:{meta['sha256']}] "
+                        f"`{ft.path}` | read: [{format_intervals(meta['read_ranges'])}] | unread: [{format_intervals(meta['unread_ranges'])}]"
+                    )
+                continue
+            pre = file_meta_cache.get(norm_path_key(ft.path))
+            excerpt, emeta = read_file_smart_with_meta(ft, min(single_file_cap, rem_b - 140), preloaded=pre)
+            if excerpt and emeta:
+                via_tag = " via cmd" if ft.via_cmd else (" dep" if ft.is_dep else "")
+                rng_tag = "full" if emeta["full"] else f"lines {format_intervals(emeta['mounted_ranges'])}"
+                hdr = f"### [{role_label}{via_tag} @ step {ft.last_step} | sha256:{emeta['sha256']} | {rng_tag} / {emeta['total_lines']}] `{ft.path}`"
+                blk = f"{hdr}\n{wrap_code_block(excerpt)}"
                 file_blocks.append(blk)
                 used_files_b += utf8_len(blk) + 2
 
-    # Section 3: Brain Root Artifacts (task.md / plans / reports) + Deduplicated Active Skills & Specs
+    # Trim file coverage map to budget
+    kept_map_lines: list[str] = []
+    used_map_b = 0
+    for ml in indexed_ref_lines:
+        mb = utf8_len(ml) + 1
+        if used_map_b + mb > BUDGET_FILE_MAP_BYTES:
+            kept_map_lines.append("- ... [additional files indexed in capture `/files`; run `--list /files`] ...")
+            break
+        kept_map_lines.append(ml)
+        used_map_b += mb
+
+    # Section 3: Brain Root Artifacts (always inline priority) + Deduplicated Active Skills/Specs (with Shrink Guard)
     seen_doc_ids: set[str] = set()
     seen_doc_shas: set[str] = set()
     doc_blocks: list[str] = []
+    indexed_skill_lines: list[str] = []
     used_docs_b = 0
+    docs_budget = int(pcfg["artifacts_skills_bytes"])
+    single_doc_cap = int(pcfg["single_skill_bytes"])
 
-    brain_arts = discover_brain_artifacts(segments, artifact_touches)
-    sorted_skills = sorted(skill_touches.values(), key=lambda x: x[1], reverse=True)
-    combined_docs = [("Brain Artifact", p, st) for p, st in brain_arts] + [("Skill/Spec", p, st) for p, st in sorted_skills]
+    combined_docs = [("Brain Artifact", p, st, idx) for idx, (p, st) in enumerate(brain_arts)] + [
+        ("Skill/Spec", p, st, idx) for idx, (p, st) in enumerate(sorted_skills)
+    ]
 
-    for kind_label, spath, sstep in combined_docs:
+    for kind_label, spath, sstep, raw_idx in combined_docs:
         if not is_eligible_text_file(spath):
             continue
-        rem_b = BUDGET_ARTIFACTS_SKILLS_BYTES - used_docs_b
-        if rem_b < 700:
-            break
         try:
-            raw_doc = Path(spath).read_text(encoding="utf-8")
+            raw_b = Path(spath).read_bytes()
+            raw_doc = raw_b.decode("utf-8").replace("\r\n", "\n")
         except (OSError, UnicodeDecodeError):
             continue
         sid, ssha = extract_skill_identity(spath, raw_doc)
@@ -1590,38 +2455,51 @@ def build_rehydration(
             continue
         seen_doc_ids.add(sid)
         seen_doc_shas.add(ssha)
+
+        doc_bytes = len(raw_b)
+        step_note = f"step {sstep}" if sstep < 90000 else "active"
+        # Apply LoopX Shrink Guard for Skills/Specs (Brain Artifacts stay inline unless over budget)
+        if kind_label == "Skill/Spec":
+            is_distant = (target_cp - sstep) > 25 if sstep < 90000 else False
+            want_fold = (
+                bool(pcfg["index_all_skills"])
+                or (bool(pcfg["index_older_large_skills"]) and doc_bytes >= SKILL_INDEX_MIN_BYTES and is_distant)
+            )
+            outline = extract_markdown_outline(raw_doc)
+            idx_line = (
+                f"- [Skill/Spec · {step_note} | {doc_bytes:,} B | sha256:{ssha[:12]}] `{spath}`"
+                + (f" — {outline}" if outline else "")
+            )
+            # Shrink guard: only fold if folding saves at least SKILL_SHRINK_MIN_SAVINGS bytes!
+            if want_fold and (doc_bytes - utf8_len(idx_line) >= SKILL_SHRINK_MIN_SAVINGS):
+                indexed_skill_lines.append(idx_line)
+                continue
+
+        rem_b = docs_budget - used_docs_b
+        if rem_b < 700:
+            outline = extract_markdown_outline(raw_doc)
+            indexed_skill_lines.append(
+                f"- [{kind_label} · {step_note} | {doc_bytes:,} B | sha256:{ssha[:12]}] `{spath}`"
+                + (f" — {outline}" if outline else "")
+            )
+            continue
         clipped_doc = clip_utf8_head_tail(
             raw_doc,
-            min(BUDGET_SINGLE_SKILL_BYTES, rem_b - 120),
+            min(single_doc_cap, rem_b - 140),
             0.72,
             "... [document middle omitted; read_file for details] ...",
         )
-        step_note = f"step {sstep}" if sstep < 90000 else "active"
-        blk = f"### [{kind_label} · {step_note}] `{spath}`\n```\n{clipped_doc}\n```"
+        blk = f"### [{kind_label} · {step_note} | sha256:{ssha[:12]}] `{spath}`\n{wrap_code_block(clipped_doc)}"
         doc_blocks.append(blk)
         used_docs_b += utf8_len(blk) + 2
 
-    # Section 4: Tiered Pre-Compaction Dialogue (Tier 1 verbatim, Tier 2 condensed) + Tier 3 Episode Index & Recall CLI
-    kept_turns: list[str] = []
-    kept_min_step = target_cp
-    used_turns_b = 0
-    for rev_idx, (s_idx, role, entry) in enumerate(reversed(dialogue_raw)):
-        is_recent = rev_idx < RECENT_VERBATIM_TURNS
-        if is_recent or role in ("user", "fork", "tools"):
-            cap_b = RECENT_TURN_MAX_BYTES if is_recent else 1_100
-            clipped = clip_utf8_head_tail(entry, cap_b, 0.72, "...[turn clipped]...")
-        else:
-            clipped = clip_utf8_head_tail(entry, OLDER_TURN_MAX_BYTES, 0.68, "...[earlier report condensed]...")
-        c_bytes = utf8_len(clipped) + 2
-        if used_turns_b + c_bytes > BUDGET_DIALOGUE_TOTAL_BYTES and kept_turns:
-            break
-        kept_turns.append(clipped)
-        kept_min_step = min(kept_min_step, s_idx)
-        used_turns_b += c_bytes
-    kept_turns.reverse()
-
     # Tier 3 Episode Directory Stubs for earlier episodes not fully covered by verbatim Tier 1
-    verbatim_cutoff = dialogue_raw[-RECENT_VERBATIM_TURNS][0] if len(dialogue_raw) >= RECENT_VERBATIM_TURNS else 0
+    if len(dialogue_raw) >= recent_verbatim_cap:
+        verbatim_cutoff = dialogue_raw[-recent_verbatim_cap][0]
+    elif is_subagent and len(episodes) > 1:
+        verbatim_cutoff = target_cp
+    else:
+        verbatim_cutoff = 0
     stub_lines: list[str] = []
     used_stub_b = 0
     for ep in episodes:
@@ -1630,16 +2508,20 @@ def build_rehydration(
         stub = ep.render_stub()
         sb = utf8_len(stub) + 1
         if used_stub_b + sb > BUDGET_EPISODE_INDEX_BYTES - 420:
-            stub_lines.append("- ... [earliest episode stubs trimmed to fit index budget] ...")
+            stub_lines.append("- ... [earliest episode stubs trimmed; run `--list /episodes` for complete TOC] ...")
             break
         stub_lines.append(stub)
         used_stub_b += sb
 
-    recall_cli_block = (
-        "### On-Demand Lossless Archive Recall (Zero Resident Overhead)\n"
-        "If you need exact lines, diffs, or command logs from any folded step range above (including `/fork` ancestors), run:\n"
-        f"- Expand step range: `bash -lc 'python -X utf8 ~/.gemini/config/hooks/agy_recall.py --cid {cur_cid} --expand START-END'`\n"
-        f"- Search full archive: `bash -lc 'python -X utf8 ~/.gemini/config/hooks/agy_recall.py --cid {cur_cid} --search \"KEYWORD\"'`"
+    cli_prefix = render_cli_prefix()
+    cap_tag = f" | capture_sha256={cap_sha[:12]}"
+    recall_cli_card = (
+        "**ON-DEMAND LOSSLESS RECALL CLI (Zero Resident Schema Overhead · Spans `/fork` Ancestors)**:\n"
+        f"- Inspect TOC / directory: `{cli_prefix} --cid {cur_cid} --list --depth 2`\n"
+        f"- Batch select capture fields: `{cli_prefix} --cid {cur_cid} --select /subagents/0 --select /files`\n"
+        f"- Batch expand step ranges: `{cli_prefix} --cid {cur_cid} --expand START-END,STEP2`\n"
+        f"- Lossless byte-cursor step read: `{cli_prefix} --cid {cur_cid} --step N --offset 0 --page-bytes 12000`\n"
+        f"- Filtered archive search: `{cli_prefix} --cid {cur_cid} --search \"KEYWORD\"`"
     )
 
     lineage_tag = ""
@@ -1651,20 +2533,26 @@ def build_rehydration(
         ]
         lineage_tag = f" | fork_lineage={'->'.join(chain_parts)}"
 
-    header_tag = f"{MARKER_PREFIX} | checkpoint={target_cp}{lineage_tag}"
-    intro = (
-        "**HANDOFF & ANTI-DUPLICATION PROTOCOL**:\n"
-        "1. `<CONTEXT_SUMMARY>` above is a lossy summary; the records below are lossless ground truth from `transcript_full.jsonl` and live disk.\n"
-        "2. Workspace file excerpts in Section 2 reflect **current live disk state** with exact line numbers — **do NOT re-run `read_file` on line ranges already shown below**.\n"
-        "3. `Tool Arcs` and `Subagent` reports in Section 2 already completed before compaction — **build on them directly and avoid duplicating finished commands or subagents**.\n"
-        "4. For older steps folded into the Episode Index, use the `--expand` / `--search` one-liners at the end of Section 4 instead of guessing."
+    header_tag = f"{MARKER_PREFIX} | checkpoint={target_cp} | profile={active_profile}{cap_tag}{lineage_tag}"
+    pinned_opening = (
+        "**HANDOFF & PROGRESSIVE READING PROTOCOL**:\n"
+        "1. `<CONTEXT_SUMMARY>` above is a lossy summary; this opening + immutable capture (`"
+        + (cap_path.name if cap_path else "in-memory")
+        + f"`, `sha256:{cap_sha[:12]}`) and `transcript_full.jsonl` are lossless ground truth.\n"
+        "2. Inline file excerpts in §2 show **live disk state with exact line numbers & `sha256`** — **do NOT re-run `read_file` on already-mounted line ranges** unless the file changed.\n"
+        "3. Large read-only files appear in the **File Coverage Map** with `read` / `unread` line intervals — continue reading unread ranges directly without re-scanning read prefixes.\n"
+        "4. Completed `Tool Arcs`, `Decisions`, and `Subagent` reports in §2 already finished before compaction — build on them directly.\n"
+        "5. Never guess folded details: use the Recall CLI below to `--list` TOC, batch `--select` / `--expand`, or page giant steps losslessly with `--step N --offset B`.\n\n"
+        + recall_cli_card
     )
 
     ordered_sections: list[str] = [
-        intro,
-        f"## 1. User Request Timeline ({real_user_count} total; native-covered tail deduplicated)\n{all_user_block}",
+        f"## 1. {sec1_title} ({real_user_count} total; native-covered & in-view duplicates folded)\n{all_user_block}",
     ]
-    if subagent_blocks or tool_snap_blocks or file_blocks:
+    if decision_lines:
+        ordered_sections.append("### Confirmed User Decisions (`ask_question`)\n" + "\n".join(decision_lines))
+
+    if subagent_blocks or tool_snap_blocks or file_blocks or kept_map_lines:
         sec2_parts = ["## 2. Live Tool State, Subagent Conclusions & Active Workspace Files"]
         if subagent_blocks:
             sec2_parts.append("### Active / Recently Completed Subagents\n" + "\n\n".join(subagent_blocks))
@@ -1672,11 +2560,25 @@ def build_rehydration(
             sec2_parts.append("### Pre-Compaction Closed Tool Arcs\n" + "\n\n".join(tool_snap_blocks))
         if file_blocks:
             sec2_parts.append("\n\n".join(file_blocks))
+        if kept_map_lines:
+            sec2_parts.append(
+                "### Unread / Reference File Coverage Map (Read Directly by Line Range)\n"
+                + "\n".join(kept_map_lines)
+            )
         ordered_sections.append("\n\n".join(sec2_parts))
-    if doc_blocks:
-        ordered_sections.append("## 3. Brain Artifacts & Active Skills/Specs (Deduplicated)\n" + "\n\n".join(doc_blocks))
 
-    sec4_parts = ["## 4. Episode Index, Pre-Compaction Dialogue & Archive Recall"]
+    if doc_blocks or indexed_skill_lines:
+        sec3_parts = ["## 3. Brain Artifacts & Active Skills/Specs (Deduplicated)"]
+        if doc_blocks:
+            sec3_parts.append("\n\n".join(doc_blocks))
+        if indexed_skill_lines:
+            sec3_parts.append(
+                "### Indexed Skills/Specs (Unread Tail — `read_file` on Demand)\n"
+                + "\n".join(indexed_skill_lines)
+            )
+        ordered_sections.append("\n\n".join(sec3_parts))
+
+    sec4_parts = ["## 4. Episode Index & Pre-Compaction Dialogue"]
     if stub_lines:
         sec4_parts.append(f"### Earlier Episode Compartments ({len(stub_lines)} indexed)\n" + "\n".join(stub_lines))
     if kept_turns:
@@ -1684,54 +2586,47 @@ def build_rehydration(
             f"### Pre-Compaction Dialogue ({len(kept_turns)} entries: recent verbatim, mid-term condensed)\n\n"
             + "\n\n".join(kept_turns)
         )
-    sec4_parts.append(recall_cli_block)
     ordered_sections.append("\n\n".join(sec4_parts))
 
-    step_chunks = pack_inject_steps(header_tag, ordered_sections, MAX_STEP_UTF8_BYTES)
+    step_chunks = pack_inject_steps(
+        header_tag, ordered_sections, MAX_STEP_UTF8_BYTES, pinned_opening=pinned_opening
+    )
     full_msg = "\n\n".join(step_chunks)
     total_utf8 = sum(utf8_len(c) for c in step_chunks)
 
-    if len(user_messages) <= 80:
-        kept_cache_users = user_messages
-    else:
-        kept_cache_users = user_messages[:5] + user_messages[-75:]
-
-    if len(episodes) <= 60:
-        kept_cache_eps = episodes
-    else:
-        kept_cache_eps = episodes[:3] + episodes[-57:]
-
-    top_cached_files = sorted(file_touches.values(), key=lambda x: (x.modified, x.last_step), reverse=True)[:12]
-    top_cached_skills = sorted(skill_touches.values(), key=lambda x: x[1], reverse=True)[:8]
-    top_cached_arts = sorted(artifact_touches.values(), key=lambda x: x[1], reverse=True)[:6]
-    top_cached_subs = sorted(subagents.values(), key=lambda x: x.last_step, reverse=True)[:MAX_SUBAGENTS]
-
-    new_sealed_cache = {
+    # Immutable capture reference replaces lossy sealed_cache truncation for future compactions.
+    new_sealed_cache: dict[str, Any] = {
         "up_to_step": target_cp - 1,
         "lineage_len": len(segments),
-        "users": [[s, t, anc] for s, t, anc in kept_cache_users],
-        "episodes": [ep.to_dict() for ep in kept_cache_eps],
-        "files": [ft.to_dict() for ft in top_cached_files],
-        "skills": [[p, st] for p, st in top_cached_skills],
-        "artifacts": [[p, st] for p, st in top_cached_arts],
-        "subagents": [sb.to_dict() for sb in top_cached_subs],
+        "capture_path": str(cap_path) if cap_path else "",
+        "capture_sha256": cap_sha,
+        "prefix_bytes": prefix_bytes_at_cp,
+        "prefix_sha256": prefix_sha,
     }
 
     return full_msg, {
         "checkpoint": target_cp,
+        "profile": active_profile,
+        "is_subagent": is_subagent,
         "fork_hops": len(resolved_ancestors),
         "user_msgs": real_user_count,
         "native_cp_users": len(native_cp_users),
+        "in_view_dedup": in_view_dedup_count,
+        "decisions": len(decision_lines),
         "subagents": len(subagent_blocks),
         "tool_snaps": len(tool_snap_blocks),
         "brain_artifacts": len(brain_arts),
         "docs_and_skills": len(doc_blocks),
+        "indexed_skills": len(indexed_skill_lines),
         "files": len(file_blocks),
+        "indexed_files": len(kept_map_lines),
         "episodes": len(episodes),
         "kept_turns": len(kept_turns),
         "inject_steps": len(step_chunks),
         "step_bytes": [utf8_len(c) for c in step_chunks],
         "chunks": step_chunks,
+        "capture_path": str(cap_path) if cap_path else "",
+        "capture_sha256": cap_sha,
         "sealed_cache": new_sealed_cache,
         "chars": len(full_msg),
         "utf8_bytes": total_utf8,
@@ -1746,6 +2641,313 @@ def _iter_full_lineage_steps(full_path: Path) -> tuple[str, list[dict[str, Any]]
     anc = resolve_fork_ancestors(full_path)
     segs = [*anc, {"cid": cur_cid, "path": str(full_path), "min_step": cur_first, "max_step": 10**9}]
     return cur_cid, segs
+
+
+def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = None) -> tuple[dict[str, Any], str, Path | None]:
+    """Load latest verified immutable capture next to transcript, or synthesize an in-memory view."""
+    captures = sorted(
+        full_path.parent.glob("recall_capture_cp*.json"),
+        key=_capture_sort_key,
+        reverse=True,
+    )
+    if captures:
+        doc, actual_sha = _load_verified_capture(captures[0], expected_sha256=expected_sha256)
+        return doc, actual_sha, captures[0]
+
+    # No saved capture yet (e.g. session without checkpoint or before v4): build in-memory view.
+    cur_cid, segs = _iter_full_lineage_steps(full_path)
+    user_requests: list[dict[str, Any]] = []
+    episodes: list[dict[str, Any]] = []
+    files_map: dict[str, FileTouch] = {}
+    subagents_map: dict[str, SubagentRecord] = {}
+    tool_arcs: list[dict[str, Any]] = []
+    cur_ep: EpisodeSummary | None = None
+    next_ep = 1
+    last_call_step = -1
+    last_call_sig = ""
+
+    for seg in segs:
+        sp = Path(seg["path"])
+        if not sp.is_file():
+            continue
+        smin, smax = int(seg["min_step"]), int(seg["max_step"])
+        is_anc = seg["cid"] != cur_cid
+        with open(sp, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                sidx = obj.get("step_index", -1)
+                if sidx < smin:
+                    continue
+                if sidx > smax:
+                    break
+                stype = obj.get("type")
+                if stype == "USER_INPUT":
+                    ut = extract_user_text(str(obj.get("content") or ""))
+                    if ut:
+                        if cur_ep is not None:
+                            cur_ep.end_step = max(cur_ep.start_step, sidx - 1)
+                            episodes.append(cur_ep.to_dict())
+                        cur_ep = EpisodeSummary(next_ep, sidx, sidx, f'"{norm_ws_text(ut)[:72]}"', 50)
+                        next_ep += 1
+                        user_requests.append({
+                            "index": len(user_requests) + 1, "step": sidx,
+                            "is_ancestor": is_anc, "native_covered": False, "text": ut,
+                        })
+                elif stype == "PLANNER_RESPONSE":
+                    tcs = obj.get("tool_calls") or []
+                    if tcs:
+                        last_call_step = sidx
+                        last_call_sig = summarize_tool_calls(tcs)
+                        for tc in tcs:
+                            tname = str(tc.get("name") or "")
+                            args = tc.get("args") or {}
+                            fp = args.get("Path")
+                            if isinstance(fp, str) and is_abs_file_path(fp) and tname in ("read_file", "edit_file", "write_file"):
+                                pkey = norm_path_key(fp)
+                                ft = files_map.setdefault(pkey, FileTouch(path=fp, last_step=sidx, is_dep=is_dep_path(fp)))
+                                ft.last_step = sidx
+                                if tname in ("edit_file", "write_file"):
+                                    ft.modified = True
+                                elif tname == "read_file":
+                                    sl = _parse_pos_int(args.get("StartLine"))
+                                    el = _parse_pos_int(args.get("EndLine"))
+                                    if sl or el:
+                                        ft.ranges.append((sl or 1, el or ((sl or 1) + 160)))
+                elif stype == "GENERIC":
+                    if str(obj.get("status") or "") == "ERROR":
+                        cleaned, ec = _clean_tool_output(str(obj.get("content") or ""), 4000)
+                        tool_arcs.append({
+                            "call_step": last_call_step, "res_step": sidx, "sig": last_call_sig,
+                            "status": "ERROR", "exit_code": ec, "output": cleaned,
+                        })
+                elif stype == "SYSTEM_MESSAGE":
+                    sc = str(obj.get("content") or "")
+                    if is_recall_system_msg(sc) or is_nudge_system_msg(sc):
+                        continue
+                    m = SUBAGENT_MSG_RE.search(sc)
+                    if m:
+                        sid = m.group(1)
+                        subagents_map[sid] = SubagentRecord(
+                            cid=sid, role="subagent", subagent_type="agent",
+                            spawn_step=sidx, last_step=sidx, status=f"Replied @ step {sidx}",
+                            reply_excerpt=m.group(2).strip(),
+                        )
+    if cur_ep is not None:
+        episodes.append(cur_ep.to_dict())
+
+    synth_doc: dict[str, Any] = {
+        "schema_version": CAPTURE_SCHEMA_VERSION,
+        "meta": {"conversation_id": cur_cid, "checkpoint": None, "fork_lineage": segs, "transcript_path": str(full_path)},
+        "user_requests": user_requests,
+        "decisions": [],
+        "subagents": [sb.to_dict() for sb in subagents_map.values()],
+        "tool_arcs": tool_arcs[-10:],
+        "files": [ft.to_dict() for ft in sorted(files_map.values(), key=lambda x: x.last_step, reverse=True)],
+        "artifacts": [],
+        "skills": [],
+        "episodes": episodes,
+    }
+    raw = (json.dumps(synth_doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    actual = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 and actual != expected_sha256.strip().lower():
+        raise ValueError(f"Synthesized capture digest mismatch: expected {expected_sha256[:12]}..., got {actual[:12]}...")
+    return synth_doc, actual, None
+
+
+def _decode_json_pointer(pointer: str) -> list[str]:
+    p = (pointer or "").strip()
+    if not p:
+        return []
+    if not p.startswith("/"):
+        raise ValueError(f"JSON Pointer must be empty or start with '/': got '{pointer}'")
+    return [tok.replace("~1", "/").replace("~0", "~") for tok in p.split("/")[1:]]
+
+
+def _encode_json_pointer(tokens: list[str | int]) -> str:
+    if not tokens:
+        return ""
+    return "/" + "/".join(str(t).replace("~", "~0").replace("/", "~1") for t in tokens)
+
+
+def _resolve_json_pointer(doc: Any, pointer: str) -> Any:
+    tokens = _decode_json_pointer(pointer)
+    cur = doc
+    for tok in tokens:
+        if isinstance(cur, dict):
+            if tok not in cur:
+                parent_ptr = _encode_json_pointer(tokens[: tokens.index(tok)])
+                raise KeyError(f"Pointer '{pointer}' not found (missing key '{tok}'; try `--list {parent_ptr or '\"\"'}`)")
+            cur = cur[tok]
+        elif isinstance(cur, list):
+            if not tok.isdigit():
+                raise KeyError(f"Pointer '{pointer}' invalid array index '{tok}'")
+            idx = int(tok)
+            if idx < 0 or idx >= len(cur):
+                raise KeyError(f"Pointer '{pointer}' index {idx} out of range (len={len(cur)})")
+            cur = cur[idx]
+        else:
+            raise KeyError(f"Pointer '{pointer}' cannot traverse scalar value")
+    return cur
+
+
+def _list_pointer_entries(val: Any, base_tokens: list[str | int], depth: int) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    if depth <= 0:
+        return entries
+    if isinstance(val, dict):
+        items = list(val.items())
+    elif isinstance(val, list):
+        items = list(enumerate(val))
+    else:
+        return entries
+    for k, v in items:
+        toks = [*base_tokens, k]
+        ptr = _encode_json_pointer(toks)
+        v_bytes = len(json.dumps(v, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        v_type = (
+            "object" if isinstance(v, dict) else
+            "array" if isinstance(v, list) else
+            "null" if v is None else
+            "boolean" if isinstance(v, bool) else
+            "number" if isinstance(v, (int, float)) else "string"
+        )
+        entry: dict[str, Any] = {"pointer": ptr, "type": v_type, "bytes": v_bytes}
+        if isinstance(v, (dict, list)):
+            entry["count"] = len(v)
+        elif isinstance(v, str):
+            entry["preview"] = norm_ws_text(v)[:72]
+        entries.append(entry)
+        if depth > 1 and isinstance(v, (dict, list)) and len(v) <= 40:
+            entries.extend(_list_pointer_entries(v, toks, depth - 1))
+    return entries
+
+
+def cli_list_capture(
+    full_path: Path,
+    pointer: str = "",
+    depth: int = 1,
+    expected_sha256: str | None = None,
+    fmt: str = "md",
+    max_output_bytes: int = CLI_MAX_OUTPUT_DEFAULT_BYTES,
+) -> str:
+    doc, sha, cap_path = _find_or_synthesize_capture(full_path, expected_sha256=expected_sha256)
+    target_val = _resolve_json_pointer(doc, pointer) if pointer else doc
+    base_tokens: list[str | int] = _decode_json_pointer(pointer) if pointer else []
+    entries = _list_pointer_entries(target_val, base_tokens, max(1, min(3, depth)))
+    cur_cid = infer_cid_from_transcript_path(full_path)
+
+    if fmt == "json":
+        payload = {
+            "ok": True,
+            "mode": "list",
+            "conversation_id": cur_cid,
+            "capture_file": str(cap_path) if cap_path else None,
+            "capture_sha256": sha,
+            "pointer": pointer,
+            "depth": depth,
+            "entries": entries,
+        }
+        raw = json.dumps(payload, ensure_ascii=False, indent=2)
+        if utf8_len(raw) <= max_output_bytes:
+            return raw
+        # Trim entries cleanly to stay strictly inside max_output_bytes.
+        trimmed = list(entries)
+        while trimmed and utf8_len(json.dumps({**payload, "entries": trimmed, "truncated": True}, ensure_ascii=False, indent=2)) > max_output_bytes:
+            trimmed.pop()
+        return json.dumps({**payload, "entries": trimmed, "truncated": True, "omitted_entries": len(entries) - len(trimmed)}, ensure_ascii=False, indent=2)
+
+    hdr = f"# Archive TOC `{cur_cid[:8]}` · pointer=`{pointer or '/'}` · depth={depth} · sha256=`{sha[:12]}`"
+    lines = [hdr]
+    used_b = utf8_len(hdr) + 120
+    for e in entries:
+        extra = f" ({e['count']} items)" if "count" in e else (f' "{e["preview"]}"' if e.get("preview") else "")
+        ln = f"- `{e['pointer']}` [{e['type']} | {e['bytes']:,} B]{extra}"
+        if used_b + utf8_len(ln) + 1 > max_output_bytes:
+            lines.append("- ... [TOC truncated to fit `--max-output-bytes`; narrow `--list /section`] ...")
+            break
+        lines.append(ln)
+        used_b += utf8_len(ln) + 1
+    lines.append(f"\nBatch read: `{render_cli_prefix()} --cid {cur_cid} --select <POINTER_1> --select <POINTER_2>`")
+    return "\n".join(lines)
+
+
+def _target_cli_flag(full_path: Path, cur_cid: str, use_transcript_flag: bool) -> str:
+    if use_transcript_flag:
+        p_s = full_path.resolve().as_posix() if os.name == "nt" else str(full_path.resolve())
+        return f'--transcript "{p_s}"' if os.name == "nt" else f"--transcript {shlex.quote(p_s)}"
+    return f"--cid {cur_cid}"
+
+
+def cli_select_capture(
+    full_path: Path,
+    pointers: list[str],
+    expected_sha256: str | None = None,
+    offset: int = 0,
+    page_bytes: int = CLI_STEP_PAGE_DEFAULT_BYTES,
+    max_output_bytes: int = CLI_MAX_OUTPUT_DEFAULT_BYTES,
+    fmt: str = "md",
+    use_transcript_flag: bool = False,
+) -> str:
+    doc, sha, cap_path = _find_or_synthesize_capture(full_path, expected_sha256=expected_sha256)
+    cur_cid = infer_cid_from_transcript_path(full_path)
+    target_flag = _target_cli_flag(full_path, cur_cid, use_transcript_flag)
+    selections: list[dict[str, Any]] = []
+    # Validate ALL pointers up-front (LoopX batch fail-closed semantics).
+    for ptr in pointers:
+        val = _resolve_json_pointer(doc, ptr)
+        selections.append({"pointer": ptr, "value": val})
+
+    serialized_body = json.dumps({"selections": selections}, ensure_ascii=False, indent=2)
+    raw_body = serialized_body.encode("utf-8")
+    sel_flags = " ".join(f"--select {shlex.quote(p)}" for p in pointers)
+
+    def _render_page(win_bytes: int) -> tuple[str, int, int, bool]:
+        chunk_text, next_offset, total_bytes, eof = slice_utf8_window(raw_body, offset, win_bytes)
+        next_cmd = (
+            None if eof else
+            f"{render_cli_prefix()} {target_flag} {sel_flags} --capture-sha256 {sha} "
+            f"--offset {next_offset} --page-bytes {page_bytes} --max-output-bytes {max_output_bytes}"
+            + (f" --format {fmt}" if fmt != "md" else "")
+        )
+        if fmt == "json":
+            rendered = json.dumps({
+                "ok": True,
+                "mode": "select",
+                "conversation_id": cur_cid,
+                "capture_file": str(cap_path) if cap_path else None,
+                "capture_sha256": sha,
+                "selected_pointers": pointers,
+                "offset": offset,
+                "next_offset": None if eof else next_offset,
+                "total_bytes": total_bytes,
+                "eof": eof,
+                "next_command": next_cmd,
+                "content": chunk_text,
+            }, ensure_ascii=False, indent=2)
+        else:
+            hdr = f"# Archive Select `{cur_cid[:8]}` · sha256=`{sha[:12]}` · bytes={offset}..{next_offset}/{total_bytes} · eof={eof}"
+            out_parts = [hdr, wrap_code_block(chunk_text, "json")]
+            if next_cmd:
+                out_parts.append(f"Continue next page:\n`{next_cmd}`")
+            rendered = "\n\n".join(out_parts)
+        return rendered, next_offset, total_bytes, eof
+
+    # Enforce serialized UTF-8 ceiling including JSON escaping and navigation metadata.
+    win_b = max(256, min(page_bytes, max_output_bytes - 480))
+    rendered_out, _, _, _ = _render_page(win_b)
+    for _ in range(4):
+        cur_len = utf8_len(rendered_out)
+        if cur_len <= max_output_bytes or win_b <= 128:
+            break
+        over = cur_len - max_output_bytes
+        win_b = max(128, win_b - over - 128)
+        rendered_out, _, _, _ = _render_page(win_b)
+    return rendered_out
 
 
 def _format_archive_step(obj: dict[str, Any], verbose: bool = False) -> str:
@@ -1770,7 +2972,7 @@ def _format_archive_step(obj: dict[str, Any], verbose: bool = False) -> str:
                 parts.append(f"Tool calls: {summarize_tool_calls(tcs)}")
         if content.strip():
             cap = 4500 if verbose else 2400
-            parts.append(clip_utf8_head_tail(content.strip(), cap, 0.7, "...[response clipped]..."))
+            parts.append(clip_utf8_head_tail(content.strip(), cap, 0.7, "...[response clipped; use `--step N --offset 0` for lossless read]..."))
         return "\n".join(parts)
     if stype == "GENERIC":
         cap = 5000 if verbose else 2200
@@ -1779,36 +2981,59 @@ def _format_archive_step(obj: dict[str, Any], verbose: bool = False) -> str:
             return ""
         tag = f" | {status}" if status and status != "DONE" else ""
         ec = f" | exit={exit_c}" if exit_c else ""
-        return f"### [Step {sidx} | TOOL_RESULT{tag}{ec}]\n```\n{cleaned}\n```"
+        return f"### [Step {sidx} | TOOL_RESULT{tag}{ec}]\n{wrap_code_block(cleaned)}"
     if stype == "SYSTEM_MESSAGE":
-        if any(p in content for p in (*MARKER_SCAN_PREFIXES, *NUDGE_SCAN_PREFIXES)):
+        if is_recall_system_msg(content) or is_nudge_system_msg(content):
             return ""
         m = SUBAGENT_MSG_RE.search(content)
         if m:
             cap = 4500 if verbose else 2000
-            body = clip_utf8_head_tail(m.group(2).strip(), cap, 0.7, "...[subagent message clipped]...")
+            body = clip_utf8_head_tail(m.group(2).strip(), cap, 0.7, "...[subagent message clipped; use `--step N --offset 0`]...")
             return f"### [Step {sidx} | SUBAGENT `{m.group(1)}`]\n{body}"
     return ""
 
 
-def cli_expand_range(full_path: Path, spec: str, verbose: bool = False, max_bytes: int | None = None) -> str:
-    m = re.match(r"^\s*(\d+)(?:\s*[-:..]+\s*(\d+))?\s*$", spec or "")
-    if not m:
-        return f"Invalid --expand range '{spec}'. Expected N or START-END (e.g. 35-48)."
-    s_start = int(m.group(1))
-    s_end = int(m.group(2)) if m.group(2) is not None else s_start
-    if s_end < s_start:
-        s_start, s_end = s_end, s_start
+def _render_lossless_step_raw(obj: dict[str, Any], verbose: bool = False) -> str:
+    """Build 100% lossless text for a single transcript step (never clipped)."""
+    sidx = obj.get("step_index", -1)
+    stype = str(obj.get("type") or "?")
+    status = str(obj.get("status") or "")
+    content = str(obj.get("content") or "")
+    parts: list[str] = [f"### [Step {sidx} | {stype}" + (f" | {status}" if status else "") + "]"]
+    if stype == "USER_INPUT":
+        parts.append(extract_user_text(content))
+    elif stype == "PLANNER_RESPONSE":
+        if verbose and obj.get("thinking"):
+            parts.append(f"<thinking>\n{str(obj.get('thinking')).strip()}\n</thinking>")
+        tcs = obj.get("tool_calls") or []
+        if tcs:
+            parts.append("Tool calls:\n" + json.dumps(tcs, ensure_ascii=False, indent=2))
+        if content.strip():
+            parts.append(content.strip())
+    else:
+        if content:
+            parts.append(content)
+    return "\n\n".join(p for p in parts if p)
 
-    budget = max_bytes or (CLI_EXPAND_VERBOSE_BYTES if verbose else CLI_EXPAND_DEFAULT_BYTES)
+
+def cli_read_step_paged(
+    full_path: Path,
+    step_num: int,
+    offset: int = 0,
+    page_bytes: int = CLI_STEP_PAGE_DEFAULT_BYTES,
+    max_output_bytes: int = CLI_MAX_OUTPUT_DEFAULT_BYTES,
+    verbose: bool = False,
+    fmt: str = "md",
+    use_transcript_flag: bool = False,
+) -> str:
+    """Lossless byte-cursor reader for any single step across /fork lineage (zero hidden truncation)."""
     cur_cid, segs = _iter_full_lineage_steps(full_path)
-    out_blocks: list[str] = [f"# Archive Expand `{cur_cid[:8]}` · Steps {s_start}..{s_end}"]
-    used_b = utf8_len(out_blocks[0]) + 4
-    truncated_at: int | None = None
-
+    target_flag = _target_cli_flag(full_path, cur_cid, use_transcript_flag)
+    target_obj: dict[str, Any] | None = None
+    source_cid = cur_cid
     for seg in segs:
         smin, smax = int(seg["min_step"]), int(seg["max_step"])
-        if smax < s_start or smin > s_end:
+        if step_num < smin or step_num > smax:
             continue
         sp = Path(seg["path"])
         if not sp.is_file():
@@ -1822,10 +3047,144 @@ def cli_expand_range(full_path: Path, spec: str, verbose: bool = False, max_byte
                 except json.JSONDecodeError:
                     continue
                 sidx = obj.get("step_index", -1)
-                if sidx < max(smin, s_start):
-                    continue
-                if sidx > min(smax, s_end):
+                if sidx == step_num:
+                    target_obj = obj
+                    source_cid = str(seg["cid"])
                     break
+                if sidx > step_num:
+                    break
+        if target_obj is not None:
+            break
+
+    if target_obj is None:
+        msg = f"Step {step_num} not found in conversation `{cur_cid[:8]}` or its `/fork` lineage."
+        if fmt == "json":
+            return json.dumps({"ok": False, "error": msg, "step": step_num}, ensure_ascii=False, indent=2)
+        return msg
+
+    full_text = _render_lossless_step_raw(target_obj, verbose=verbose)
+    raw_bytes = full_text.encode("utf-8")
+    step_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+    def _render_step_page(win_bytes: int) -> str:
+        chunk_text, next_offset, total_bytes, eof = slice_utf8_window(raw_bytes, offset, win_bytes)
+        next_cmd = (
+            None if eof else
+            f"{render_cli_prefix()} {target_flag} --step {step_num} --offset {next_offset} "
+            f"--page-bytes {page_bytes} --max-output-bytes {max_output_bytes}"
+            + (" --verbose" if verbose else "")
+            + (f" --format {fmt}" if fmt != "md" else "")
+        )
+        if fmt == "json":
+            return json.dumps({
+                "ok": True,
+                "mode": "step",
+                "conversation_id": cur_cid,
+                "source_cid": source_cid,
+                "step": step_num,
+                "sha256": step_sha,
+                "offset": offset,
+                "next_offset": None if eof else next_offset,
+                "total_bytes": total_bytes,
+                "eof": eof,
+                "next_command": next_cmd,
+                "content": chunk_text,
+            }, ensure_ascii=False, indent=2)
+        hdr = (
+            f"# Lossless Step Read `{cur_cid[:8]}` · step={step_num} · sha256=`{step_sha[:12]}` "
+            f"· bytes={offset}..{next_offset}/{total_bytes} · eof={eof}"
+        )
+        out_parts = [hdr, chunk_text]
+        if next_cmd:
+            out_parts.append(f"\nContinue reading next page:\n`{next_cmd}`")
+        return "\n\n".join(out_parts)
+
+    win_b = max(256, min(page_bytes, max_output_bytes - 512))
+    rendered_out = _render_step_page(win_b)
+    for _ in range(4):
+        cur_len = utf8_len(rendered_out)
+        if cur_len <= max_output_bytes or win_b <= 128:
+            break
+        over = cur_len - max_output_bytes
+        win_b = max(128, win_b - over - 128)
+        rendered_out = _render_step_page(win_b)
+    return rendered_out
+
+
+def _parse_expand_ranges(spec: str) -> list[tuple[int, int]] | None:
+    ranges: list[tuple[int, int]] = []
+    for part in (spec or "").split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        m = re.match(r"^(\d+)(?:\s*(?:-|:|\.\.)\s*(\d+))?$", tok)
+        if not m:
+            return None
+        s = int(m.group(1))
+        e = int(m.group(2)) if m.group(2) is not None else s
+        if e < s:
+            s, e = e, s
+        ranges.append((s, e))
+    if not ranges:
+        return None
+    ranges.sort()
+    merged: list[tuple[int, int]] = [ranges[0]]
+    for s, e in ranges[1:]:
+        ps, pe = merged[-1]
+        if s <= pe + 1:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def cli_expand_range(
+    full_path: Path,
+    spec: str,
+    verbose: bool = False,
+    max_bytes: int | None = None,
+    fmt: str = "md",
+) -> str:
+    ranges = _parse_expand_ranges(spec)
+    if not ranges:
+        return f"Invalid --expand range '{spec}'. Expected N, START-END, or comma-separated ranges (e.g. 10-15,42,60-65)."
+
+    budget = max_bytes or (CLI_EXPAND_VERBOSE_BYTES if verbose else CLI_EXPAND_DEFAULT_BYTES)
+    cur_cid, segs = _iter_full_lineage_steps(full_path)
+    range_label = ", ".join(f"{a}..{b}" if a != b else str(a) for a, b in ranges)
+    header = f"# Archive Expand `{cur_cid[:8]}` · Steps {range_label}"
+    out_blocks: list[str] = [header]
+    json_steps: list[dict[str, Any]] = []
+    used_b = utf8_len(header) + 120
+    truncated_at: int | None = None
+    global_min = ranges[0][0]
+    global_max = ranges[-1][1]
+
+    def _in_ranges(step_i: int) -> bool:
+        return any(a <= step_i <= b for a, b in ranges)
+
+    for seg in segs:
+        smin, smax = int(seg["min_step"]), int(seg["max_step"])
+        if smax < global_min or smin > global_max:
+            continue
+        sp = Path(seg["path"])
+        if not sp.is_file():
+            continue
+        with open(sp, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                sidx = obj.get("step_index", -1)
+                if sidx < max(smin, global_min):
+                    continue
+                if sidx > min(smax, global_max):
+                    break
+                if not _in_ranges(sidx):
+                    continue
                 rendered = _format_archive_step(obj, verbose=verbose)
                 if not rendered:
                     continue
@@ -1834,20 +3193,49 @@ def cli_expand_range(full_path: Path, spec: str, verbose: bool = False, max_byte
                     truncated_at = sidx
                     break
                 out_blocks.append(rendered)
+                json_steps.append({"step": sidx, "type": obj.get("type"), "text": rendered})
                 used_b += rb
         if truncated_at is not None:
             break
+
+    if fmt == "json":
+        payload = {
+            "ok": True,
+            "mode": "expand",
+            "conversation_id": cur_cid,
+            "ranges": [list(r) for r in ranges],
+            "truncated_at_step": truncated_at,
+            "steps": json_steps,
+        }
+        raw_j = json.dumps(payload, ensure_ascii=False, indent=2)
+        if utf8_len(raw_j) <= budget:
+            return raw_j
+        trimmed = list(json_steps)
+        last_dropped = truncated_at
+        while trimmed and utf8_len(json.dumps({**payload, "steps": trimmed, "truncated_at_step": last_dropped}, ensure_ascii=False, indent=2)) > budget:
+            last_dropped = trimmed.pop()["step"]
+        return json.dumps({**payload, "steps": trimmed, "truncated_at_step": last_dropped}, ensure_ascii=False, indent=2)
 
     if len(out_blocks) == 1:
         out_blocks.append("*(No matching steps found in requested range.)*")
     elif truncated_at is not None:
         out_blocks.append(
-            f"\n... [Output capped at {budget} bytes before step {truncated_at}; re-run with `--expand {truncated_at}-{s_end}`] ..."
+            f"\n... [Output capped at {budget} bytes before step {truncated_at}; "
+            f"re-run with `--expand {truncated_at}-{global_max}` or `--step {truncated_at} --offset 0`] ..."
         )
     return "\n\n".join(out_blocks)
 
 
-def cli_search_archive(full_path: Path, query: str, limit: int = 15, max_bytes: int = CLI_SEARCH_DEFAULT_BYTES) -> str:
+def cli_search_archive(
+    full_path: Path,
+    query: str,
+    limit: int = 15,
+    max_bytes: int = CLI_SEARCH_DEFAULT_BYTES,
+    step_type: str = "",
+    errors_only: bool = False,
+    order: str = "latest",
+    fmt: str = "md",
+) -> str:
     q = (query or "").strip()
     if not q:
         return "Empty --search query."
@@ -1856,8 +3244,12 @@ def cli_search_archive(full_path: Path, query: str, limit: int = 15, max_bytes: 
     except re.error:
         pat = re.compile(re.escape(q), re.I)
 
+    norm_type = (step_type or "").strip().upper()
+    type_aliases = {"TOOL": "GENERIC", "TOOL_RESULT": "GENERIC", "SUBAGENT": "SYSTEM_MESSAGE", "USER": "USER_INPUT", "ASSISTANT": "PLANNER_RESPONSE"}
+    target_type = type_aliases.get(norm_type, norm_type)
+
     cur_cid, segs = _iter_full_lineage_steps(full_path)
-    hits: list[str] = []
+    hits: list[dict[str, Any]] = []
     for seg in segs:
         smin, smax = int(seg["min_step"]), int(seg["max_step"])
         sp = Path(seg["path"])
@@ -1880,8 +3272,13 @@ def cli_search_archive(full_path: Path, query: str, limit: int = 15, max_bytes: 
                 stype = str(obj.get("type") or "")
                 if stype == "CHECKPOINT":
                     continue
+                if target_type and stype != target_type:
+                    continue
+                status_s = str(obj.get("status") or "")
+                if errors_only and status_s != "ERROR":
+                    continue
                 raw_c = str(obj.get("content") or "")
-                if stype == "SYSTEM_MESSAGE" and any(p in raw_c for p in (*MARKER_SCAN_PREFIXES, *NUDGE_SCAN_PREFIXES)):
+                if stype == "SYSTEM_MESSAGE" and (is_recall_system_msg(raw_c) or is_nudge_system_msg(raw_c)):
                     continue
                 tcs_str = json.dumps(obj.get("tool_calls") or [], ensure_ascii=False) if obj.get("tool_calls") else ""
                 hay = f"{extract_user_text(raw_c) if stype == 'USER_INPUT' else raw_c}\n{tcs_str}"
@@ -1891,34 +3288,72 @@ def cli_search_archive(full_path: Path, query: str, limit: int = 15, max_bytes: 
                 start_c = max(0, m.start() - 80)
                 end_c = min(len(hay), m.end() + 140)
                 snip = norm_ws_text(hay[start_c:end_c])
-                hits.append(f"- **[Step {sidx} | {stype}{seg_tag}]**: {snip}")
+                hits.append({
+                    "step": sidx, "type": stype, "status": status_s,
+                    "fork": str(seg["cid"])[:8] if seg["cid"] != cur_cid else "",
+                    "snippet": snip,
+                    "line": f"- **[Step {sidx} | {stype}{seg_tag}]**: {snip}",
+                })
+
+    selected = [] if limit <= 0 else (hits[:limit] if order == "oldest" else hits[-limit:])
+    if fmt == "json":
+        clean_hits = [{k: v for k, v in h.items() if k != "line"} for h in selected]
+        payload = {
+            "ok": True,
+            "mode": "search",
+            "conversation_id": cur_cid,
+            "query": q,
+            "total_hits": len(hits),
+            "order": order,
+            "hits": clean_hits,
+        }
+        raw_j = json.dumps(payload, ensure_ascii=False, indent=2)
+        if utf8_len(raw_j) <= max_bytes:
+            return raw_j
+        trimmed_hits = list(clean_hits)
+        while trimmed_hits and utf8_len(json.dumps({**payload, "hits": trimmed_hits, "truncated": True}, ensure_ascii=False, indent=2)) > max_bytes:
+            trimmed_hits.pop()
+        return json.dumps({**payload, "hits": trimmed_hits, "truncated": True, "omitted_hits": len(clean_hits) - len(trimmed_hits)}, ensure_ascii=False, indent=2)
 
     if not hits:
         return f"# Archive Search `{cur_cid[:8]}` for `{q}`\n*(0 matches across session and `/fork` lineage.)*"
 
-    selected = hits[-limit:]
-    header = f"# Archive Search `{cur_cid[:8]}` for `{q}` ({len(hits)} total hits, showing latest {len(selected)})"
+    header = f"# Archive Search `{cur_cid[:8]}` for `{q}` ({len(hits)} total hits, showing {order} {len(selected)})"
     out_lines = [header]
-    used_b = utf8_len(header) + 120
+    used_b = utf8_len(header) + 160
     for h in selected:
-        hb = utf8_len(h) + 1
+        hb = utf8_len(h["line"]) + 1
         if used_b + hb > max_bytes:
             break
-        out_lines.append(h)
+        out_lines.append(h["line"])
         used_b += hb
-    out_lines.append(f"\nUse `--cid {cur_cid} --expand STEP` (e.g. `START-END`) to inspect full step context.")
+    out_lines.append(
+        f"\nUse `--cid {cur_cid} --expand STEP` (batch: `10-15,42`) or `--step STEP --offset 0` for lossless context."
+    )
     return "\n".join(out_lines)
 
 
 def run_cli(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="agy-recall: On-Demand Post-Compaction Archive Recall CLI")
+    parser = argparse.ArgumentParser(description="agy-recall v4: On-Demand Lossless Post-Compaction Archive Recall CLI")
     parser.add_argument("--cid", default="", help="Conversation ID or prefix")
     parser.add_argument("--transcript", default="", help="Explicit path to transcript_full.jsonl")
-    parser.add_argument("--expand", default="", help="Step or range to expand, e.g. 42 or 35-48")
+    parser.add_argument("--list", nargs="?", const="", default=None, help="Inspect structured capture TOC (optional JSON pointer, e.g. /files)")
+    parser.add_argument("--depth", type=int, default=1, help="Directory listing depth for --list (1..3)")
+    parser.add_argument("--select", action="append", default=[], help="Batch-select capture JSON Pointer (repeatable, e.g. --select /subagents/0)")
+    parser.add_argument("--capture-sha256", default="", help="Pin expected capture SHA-256 digest (fail-closed on mismatch)")
+    parser.add_argument("--expand", default="", help="Step, range, or comma-separated batch ranges (e.g. 42 or 10-15,42,60-65)")
+    parser.add_argument("--step", type=int, default=None, help="Lossless byte-cursor read for a single step number")
+    parser.add_argument("--offset", type=int, default=0, help="UTF-8 byte offset cursor for --step or --select")
+    parser.add_argument("--page-bytes", type=int, default=CLI_STEP_PAGE_DEFAULT_BYTES, help="Max UTF-8 content bytes per page")
+    parser.add_argument("--max-output-bytes", type=int, default=CLI_MAX_OUTPUT_DEFAULT_BYTES, help="Total serialized output UTF-8 ceiling")
     parser.add_argument("--search", default="", help="Keyword or regex to search across lineage")
-    parser.add_argument("--verbose", action="store_true", help="Include thinking and full tool args in --expand")
+    parser.add_argument("--type", dest="step_type", default="", help="Filter --search by step type (USER, ASSISTANT, TOOL, SUBAGENT)")
+    parser.add_argument("--errors-only", action="store_true", help="Filter --search to ERROR steps only")
+    parser.add_argument("--order", choices=("latest", "oldest"), default="latest", help="Sort order for --search hits")
+    parser.add_argument("--format", dest="fmt", choices=("md", "json"), default="md", help="Output format")
+    parser.add_argument("--verbose", action="store_true", help="Include thinking and full tool args in --expand / --step")
     parser.add_argument("--limit", type=int, default=15, help="Max hits for --search")
-    parser.add_argument("--max-bytes", type=int, default=0, help="Override UTF-8 output cap")
+    parser.add_argument("--max-bytes", type=int, default=0, help="Override UTF-8 output cap (legacy alias)")
     args = parser.parse_args(argv)
 
     if hasattr(sys.stdout, "reconfigure"):
@@ -1928,14 +3363,40 @@ def run_cli(argv: list[str]) -> int:
     if tpath is None or not tpath.is_file():
         print(f"Transcript not found for cid='{args.cid}' transcript='{args.transcript}'")
         return 1
+
+    eff_max_out = args.max_bytes or args.max_output_bytes
+    expected_sha = args.capture_sha256.strip() or None
+
+    use_tx_flag = bool(args.transcript)
+    if args.list is not None:
+        print(cli_list_capture(tpath, pointer=args.list, depth=args.depth, expected_sha256=expected_sha, fmt=args.fmt, max_output_bytes=eff_max_out))
+        return 0
+    if args.select:
+        print(cli_select_capture(
+            tpath, pointers=args.select, expected_sha256=expected_sha,
+            offset=args.offset, page_bytes=args.page_bytes, max_output_bytes=eff_max_out,
+            fmt=args.fmt, use_transcript_flag=use_tx_flag,
+        ))
+        return 0
+    if args.step is not None:
+        print(cli_read_step_paged(
+            tpath, step_num=args.step, offset=args.offset, page_bytes=args.page_bytes,
+            max_output_bytes=eff_max_out, verbose=args.verbose, fmt=args.fmt,
+            use_transcript_flag=use_tx_flag,
+        ))
+        return 0
     if args.expand:
-        print(cli_expand_range(tpath, args.expand, verbose=args.verbose, max_bytes=(args.max_bytes or None)))
+        exp_cap = args.max_bytes or (args.max_output_bytes if args.max_output_bytes != CLI_MAX_OUTPUT_DEFAULT_BYTES else None)
+        print(cli_expand_range(tpath, args.expand, verbose=args.verbose, max_bytes=exp_cap, fmt=args.fmt))
         return 0
     if args.search:
-        cap = args.max_bytes or CLI_SEARCH_DEFAULT_BYTES
-        print(cli_search_archive(tpath, args.search, limit=args.limit, max_bytes=cap))
+        srch_cap = args.max_bytes or (args.max_output_bytes if args.max_output_bytes != CLI_MAX_OUTPUT_DEFAULT_BYTES else CLI_SEARCH_DEFAULT_BYTES)
+        print(cli_search_archive(
+            tpath, args.search, limit=args.limit, max_bytes=srch_cap,
+            step_type=args.step_type, errors_only=args.errors_only, order=args.order, fmt=args.fmt,
+        ))
         return 0
-    print("Specify --expand START-END or --search QUERY.")
+    print("Specify --list, --select POINTER, --expand START-END, --step N, or --search QUERY.")
     return 1
 
 
@@ -2006,7 +3467,6 @@ def run_hook() -> None:
     nudge_epoch = state.get("last_nudge_epoch")
     cached_ancestors = state.get("fork_ancestors")
     sealed_cache = state.get("sealed_cache")
-    event_name = str(payload.get("hookEventName") or "PreInvocation")
 
     latest_cp, max_step, new_offset, latest_tokens, saw_nudge = scan_compact_tail(
         compact_path, prev_offset, prev_cp, prev_tokens
@@ -2016,7 +3476,6 @@ def run_hook() -> None:
         nudge_epoch = cur_epoch
 
     if latest_cp is None or latest_cp == prev_cp:
-        # Optional single-shot High-Water Nudge before auto-compaction hits (only on PreInvocation)
         nudge_enabled = os.environ.get("AGY_RECALL_NUDGE", os.environ.get("AGY_REHYDRATE_NUDGE", "1")).strip() != "0"
         try:
             hw_limit = int(os.environ.get("AGY_RECALL_HIGH_WATER", os.environ.get("AGY_REHYDRATE_HIGH_WATER", str(DEFAULT_HIGH_WATER_TOKENS))))
@@ -2028,6 +3487,7 @@ def run_hook() -> None:
             and event_name == "PreInvocation"
             and latest_tokens >= hw_limit
             and nudge_epoch != cur_epoch
+            and not detect_subagent_transcript(full_path)
         ):
             save_state(state_path, latest_cp, new_offset, cached_ancestors, latest_tokens, cur_epoch, sealed_cache)
             nudge_msg = (

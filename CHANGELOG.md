@@ -1,0 +1,30 @@
+# Changelog
+
+All notable changes to **agy-recall** are documented in this file.
+
+## [4.0.0] - 2026-11-21
+
+### Added
+- **Immutable Checkpoint Captures (`recall_capture_cp<N>.json` + SHA-256)**: Writes complete structured state snapshots before projecting the model view, replacing lossy multi-compaction `sealed_cache` truncation with digest-verified lossless continuity.
+- **LoopX-Inspired Progressive Delivery Profiles (`AGY_RECALL_PROFILE=balanced|progressive|full`)**:
+  - Default `balanced` profile keeps hot modified code, closed tool arcs, subagent conclusions, `ask_question` decisions, and `task.md` inline while folding giant read-only files (`> 400` lines / `> 12 KB`) into a compact **Unread / Reference File Coverage Map** (`read: [...] | unread: [...] | sha256:...`).
+  - Shrink Guard keeps small files and small skills inline whenever indexing would not meaningfully reduce payload bytes.
+  - Same-response exact deduplication folds long prompts already shown verbatim in Section 4 Dialogue.
+- **Book-Style Lossless Recall CLI**:
+  - `--list [POINTER] --depth N`: Structured TOC inspection (Markdown or `--format json`) with pointer types, counts, and UTF-8 sizes.
+  - `--select POINTER` (repeatable) + `--capture-sha256`: Batch multi-pointer reads in a single CLI call with fail-closed digest verification.
+  - Batch multi-range `--expand 10-15,42,60-65` across `/fork` ancestors.
+  - True lossless byte-cursor pagination via `--step N --offset B --page-bytes P --max-output-bytes M` (eliminating the legacy 5 KB single-step clipping ceiling; enforces serialized UTF-8 output ceilings and emits runnable `next_command`).
+  - Filtered `--search` supporting `--type`, `--errors-only`, `--order latest|oldest`, and `--format json`.
+- **Subagent / Swarm & Tooling Awareness**: Detects subagent sessions (`0 USER_INPUT` / `# Parent Agent Messages`), suppresses invalid `/compact` nudges for subagents, restores Parent Agent briefs, segments worker episodes by phase, extracts `ask_question` user decisions and `swarm` worker additions, falls back to explicit `/node_modules/` reads when workspace slots are empty, and disambiguates colliding basenames (`pkg/index.js`).
+- **Reproducible Synthetic Benchmark & CI**: Added `benchmarks/replay_bench.py`, expanded `tests/test_agy_recall.py` to 8 isolated suites, and added cross-platform GitHub Actions CI (`.github/workflows/ci.yml`).
+
+### Fixed
+- **Strict Marker Header Anchoring**: Eliminated false-positive marker matching when subagent replies quote `[AGY-RECALL` or `[POST-COMPACT REHYDRATION` (which previously dropped subagent reports or falsely marked checkpoints as already rehydrated).
+- **Dynamic Safe Markdown Fences & Anchor-First Packing**: Prevents nested ```` ``` ```` blocks inside `SKILL.md` / Markdown files from breaking outer code fences; pins the handoff protocol and Recall CLI card in Part 1 while preserving the tail chunk if input exceeds `MAX_INJECT_STEPS`.
+- **Line Number & Provenance Consistency**: Full-file excerpts now include exact `1:` line numbers and 12-char `sha256` digests, with improved non-boilerplate edit anchor localization and cross-platform CLI command rendering.
+
+## [3.0.0] - 2026-11-16
+
+### Added
+- Initial public release of `agy-recall` v3: 1 ms incremental tail scan, 48 KiB multi-step UTF-8 packing, native `CHECKPOINT` user-request deduplication, cross-`/fork` lineage resolution (CLI `history.jsonl` + Desktop `conversation_summaries.db`), subagent report recovery, Brain root artifacts lane, `Episode` compartments, 450K high-water single-shot nudge, and `--expand` / `--search` CLI.

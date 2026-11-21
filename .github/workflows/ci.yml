@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.12", "3.13"]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run functional and regression tests
+        run: python -X utf8 tests/test_agy_recall.py
+
+      - name: Run bilingual README parity and hygiene checks
+        run: python -X utf8 tests/test_docs_parity.py
+
+      - name: Run synthetic replay benchmark smoke check
+        run: python -X utf8 benchmarks/replay_bench.py --smoke
