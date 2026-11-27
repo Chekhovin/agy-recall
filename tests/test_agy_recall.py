@@ -450,6 +450,50 @@ def test_profile_modes_shrink_progressively() -> None:
         assert st_prog["indexed_files"] > st_bal["indexed_files"]
 
 
+def test_self_swarm_notice_ignored_and_stale_ref_indexed() -> None:
+    with tempfile.TemporaryDirectory(dir=str(REPO_ROOT)) as td:
+        root = Path(td)
+        ws = root / "ws"
+        ws.mkdir()
+        stale_ref = ws / "old_lint.sh"
+        stale_ref.write_text("#!/usr/bin/env bash\n" + ("echo ok\n" * 60), encoding="utf-8")
+        fresh_ref = ws / "fresh_helper.py"
+        fresh_ref.write_text("def fresh_fn():\n    return 42\n", encoding="utf-8")
+
+        cid = "eeeeeeee-1111-2222-3333-444444444444"
+        logs = root / "antigravity" / "brain" / cid / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        rows = [
+            {"step_index": 0, "created_at": "2026-11-27T01:00:00Z", "type": "USER_INPUT", "content": "<USER_REQUEST>Start work</USER_REQUEST>"},
+            {"step_index": 5, "created_at": "2026-11-27T01:00:02Z", "type": "PLANNER_RESPONSE", "content": "Read old script", "tool_calls": [
+                {"name": "read_file", "args": {"Path": str(stale_ref)}},
+            ]},
+            {"step_index": 6, "created_at": "2026-11-27T01:00:03Z", "type": "GENERIC", "status": "DONE", "content": "OK"},
+            {
+                "step_index": 120,
+                "created_at": "2026-11-27T01:10:00Z",
+                "type": "SYSTEM_MESSAGE",
+                "content": f"[Message] timestamp=2026-11-27T01:10:00Z sender={cid} priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #2",
+            },
+            {"step_index": 240, "created_at": "2026-11-27T01:20:00Z", "type": "PLANNER_RESPONSE", "content": "Read fresh helper", "tool_calls": [
+                {"name": "read_file", "args": {"Path": str(fresh_ref)}},
+            ]},
+            {"step_index": 241, "created_at": "2026-11-27T01:20:02Z", "type": "GENERIC", "status": "DONE", "content": "OK"},
+            {"step_index": 260, "created_at": "2026-11-27T01:25:00Z", "type": "CHECKPOINT", "content": "# Resuming\n<summary>CP</summary>"},
+        ]
+        full_p = logs / "transcript_full.jsonl"
+        write_jsonl(full_p, rows)
+
+        msg_bal, st_bal = ar.build_rehydration(full_p, up_to_checkpoint_step=260, profile="balanced", write_capture=False)
+        assert st_bal["subagents"] == 0, f"self swarm notice should not be recorded as subagent: {st_bal}"
+        assert "def fresh_fn():" in msg_bal
+        assert "old_lint.sh" in msg_bal
+        assert "echo ok" not in msg_bal, "stale read-only reference (>200 steps old) should fold into coverage map in balanced mode"
+
+        msg_full, _ = ar.build_rehydration(full_p, up_to_checkpoint_step=260, profile="full", write_capture=False)
+        assert "echo ok" in msg_full, "full profile should still inline stale read-only references"
+
+
 if __name__ == "__main__":
     test_utf8_and_anchor_first_packing()
     test_safe_markdown_fence_no_breakout()
@@ -459,4 +503,5 @@ if __name__ == "__main__":
     test_subagent_session_and_node_modules_fallback()
     test_multi_compaction_lossless_capture_continuity()
     test_profile_modes_shrink_progressively()
-    print("OK: all agy-recall v4 functional & regression tests passed (8 suites).")
+    test_self_swarm_notice_ignored_and_stale_ref_indexed()
+    print("OK: all agy-recall v4 functional & regression tests passed (9 suites).")

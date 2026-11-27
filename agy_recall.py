@@ -63,6 +63,7 @@ FRESH_CHECKPOINT_MAX_GAP = 8
 # Progressive/Balanced thresholds (shrink-guard informed by LoopX Context Delivery)
 LARGE_REF_FILE_LINES = 400
 LARGE_REF_FILE_BYTES = 12_000
+STALE_REF_STEP_GAP = 200
 SKILL_INDEX_MIN_BYTES = 4_500
 SKILL_SHRINK_MIN_SAVINGS = 1_000
 IN_VIEW_DEDUP_MIN_BYTES = 180
@@ -2078,6 +2079,8 @@ def build_rehydration(
                                 (step_idx, "user", f"[Step {step_idx} | Parent Agent]:\n{reply_body}", reply_body)
                             )
                         else:
+                            if sender_id in {cur_cid, str(seg["cid"])} or reply_body.startswith("[swarm] new board message"):
+                                continue
                             rec = subagents.get(sender_id)
                             if rec is None:
                                 rec = SubagentRecord(
@@ -2359,9 +2362,10 @@ def build_rehydration(
             continue
         file_meta_cache[fkey] = meta
         is_large_ref = (meta["total_lines"] > LARGE_REF_FILE_LINES) or (meta["bytes"] > LARGE_REF_FILE_BYTES)
+        is_stale_ref = (target_cp - ft.last_step) > STALE_REF_STEP_GAP
         should_index = (
             bool(pcfg["index_all_ref_files"])
-            or (bool(pcfg["index_large_ref_files"]) and is_large_ref)
+            or (bool(pcfg["index_large_ref_files"]) and (is_large_ref or is_stale_ref))
             or len(inline_refs) >= int(pcfg["max_ref_files"])
         )
         if should_index:

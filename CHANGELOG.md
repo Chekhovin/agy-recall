@@ -2,6 +2,12 @@
 
 All notable changes to **agy-recall** are documented in this file.
 
+## [4.0.2] - 2026-11-27
+
+### Fixed
+- **Self-Sender Swarm Notice Filtering**: Skips `[Message]` system notices where `sender` equals the current session ID or carries `[swarm] new board message`, preventing self-referential pseudo-subagent entries in captures and projections.
+- **Stale Read-Only Reference Folding (`STALE_REF_STEP_GAP = 200`)**: In `balanced` mode, read-only reference files touched more than 200 steps before the checkpoint automatically fold into the **Unread / Reference File Coverage Map** instead of consuming inline code budget (`full` mode keeps classic inline behavior).
+
 ## [4.0.1] - 2026-11-21
 
 ### Fixed
