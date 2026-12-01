@@ -2,6 +2,20 @@
 
 All notable changes to **agy-recall** are documented in this file.
 
+## [4.1.0] - 2026-12-01
+
+### Changed
+- **Default Profile Switched to Lean `progressive` (`DEFAULT_PROFILE = "progressive"`)**: Compacted sessions now default to single-chunk high-signal rehydration (`files_total_bytes = 6_500`, `single_file_bytes = 3_500`, `skill_index_bytes = 1_600`, `dialogue_total_bytes = 5_500`, `recent_verbatim_turns = 4`, `max_dialogue_turns = 10`, `episode_index_bytes = 2_600`). Set `AGY_RECALL_PROFILE=balanced` or `full` anytime to restore wider inline context.
+- **Newest-First Episode Directory Trimming**: Episode index budget overflow now keeps the most recent episode compartments (`reversed(episodes)`) and inserts a leading truncation pointer instead of dropping recent history.
+
+### Added
+- **Skill & Modified-File Recency Windows (`STALE_SKILL_STEP_GAP = 80`, `STALE_MOD_FILE_STEP_GAP = 120`)**: Skills touched more than 80 steps before the checkpoint always fold into the capped skill outline index (even when `< 1 KB` or in `balanced` mode), and modified files older than 120 steps move into the **File Coverage Map** instead of consuming inline file budget.
+- **Expanded Regression Suite**: Added the 10th isolated suite covering default `progressive` profile, background task completion & server restart closure, stale skill/modified-file recency folding, wait-filler filtering, and fence-safe heading downgrade.
+
+### Fixed
+- **False `(RUNNING)` Tool Arcs & Stale Subagents**: Parses `SYSTEM_MESSAGE` background task completion notices (`Task id "..." finished with result:`) to backfill exit codes and output onto open `RUNNING` tool arcs, and closes remaining `RUNNING` arcs / `Running` subagents on `server restart` notices.
+- **Dialogue Filler & Heading Collision Cleanup**: Drops non-final toolless waiting-status chatter in Section 4 Dialogue (`WAIT_FILLER_RE`) and downgrades raw `#`–`###` Markdown headings outside fenced code blocks (`downgrade_md_headings`) so historical replies cannot hijack the `§1–§4` rehydration outline.
+
 ## [4.0.2] - 2026-11-27
 
 ### Fixed

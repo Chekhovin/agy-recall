@@ -19,13 +19,13 @@
 
 When Antigravity compacts a session, the native `CHECKPOINT` retains only the ~10 most recent user prompts plus a high-level summary: modified code line ranges, command exit codes, confirmed `ask_question` decisions, subagent verification reports, session `task.md` checklists, and pre-`/fork` constraints all disappear. Conversely, dumping every historical file and distant reference document inline wastes context budget and crowds out active code.
 
-| Dimension | Native `/compact` / Auto-Compaction | With `agy-recall` v4 (`v4.0.2`) |
+| Dimension | Native `/compact` / Auto-Compaction | With `agy-recall` v4 (`v4.1.0`) |
 | :--- | :--- | :--- |
 | **Idle Turn Overhead** | 0 | **~1 ms byte-offset tail scan returning `{}`, zero prefix jitter (96%+ live cache hit rate)** |
-| **48 KiB Host Limit & Fences** | Oversized injections truncate; nested code blocks break | **Anchor-first packing pins protocol & CLI in Part 1; dynamic safe fences (`1–4` parts `<= 43 KB`)** |
+| **48 KiB Host Limit & Fences** | Oversized injections truncate; nested code blocks break | **Anchor-first packing pins protocol & CLI in Part 1; default `progressive` stays compact in 1 chunk (`1–4` parts `<= 43 KB`)** |
 | **Immutable Capture & Multi-CP** | Repeated summaries erode early constraints | Saves SHA-256 `recall_capture_cp<N>.json` for lossless multi-compaction and `/fork` continuity |
-| **Giant / Stale Docs & Hot Code** | Inspected ranges disappear; large docs get re-scanned | Modified code carries exact line numbers + `sha256`; giant (`> 400` lines) and stale (`> 200` steps old) read-only refs fold into **read/unread coverage maps** |
-| **Subagents, Swarm & Decisions** | Subagent bodies & Q&A decisions drop; worker blind spots | Restores real subagents, `ask_question` decisions & parent briefs; filters self-sender `[swarm] new board message` noise and mutes invalid nudges |
+| **Giant / Stale Files, Skills & Recency** | Inspected ranges disappear; stale docs bloat opener | Hot modified code (`≤ 120` steps) carries line numbers + `sha256`; read-only refs, `> 80`-step skills & `> 120`-step edits fold into **coverage maps / index** |
+| **Subagents, Bg Tasks, Swarm & Decisions** | Subagent bodies, async exits & decisions go stale | Closes async `Task id ... finished` and `server restart` arcs (zero fake `RUNNING`); filters self `[swarm]` noise & wait filler |
 | **Deep & Giant-Step Recall** | Folded steps & >5 KB tracebacks cannot be read intact | **Book-style CLI**: `--list` TOC, batch `--select`/`--expand`, lossless byte-cursor `--step` & `--search` |
 
 ## Quick Install
@@ -74,10 +74,10 @@ Copy `agy_recall.py` to `~/.gemini/config/hooks/agy_recall.py` and merge the fol
 
 Once installed, `agy-recall` runs transparently across every workspace:
 
-1. **Progressive Opening Injection**: On the next model invocation after `/compact` or auto-compaction, `agy-recall` injects `[AGY-RECALL v4 | checkpoint=N | profile=balanced | capture_sha256=...]`. Hot modified files (with exact line numbers and `sha256`), closed error tool arcs, real subagent conclusions (automatically filtering out self-sender `[swarm] new board message` notices), `ask_question` decisions, and `task.md` appear inline. Giant read-only docs (`> 400` lines / `> 12 KB`) and stale read-only reference files touched more than `200` steps before the checkpoint (`STALE_REF_STEP_GAP = 200`) automatically fold into exact `read / unread` line coverage maps in `balanced` mode (press `Ctrl+O` to inspect).
+1. **Progressive Opening Injection**: On the next model invocation after `/compact` or auto-compaction, `agy-recall` injects `[AGY-RECALL v4 | checkpoint=N | profile=progressive | capture_sha256=...]`. Hot modified files (`≤ 120` steps, with exact line numbers and `sha256`), closed tool arcs (backfilling async background task `finished` results and `server restart` states), real subagent conclusions (filtering out self-sender `[swarm] new board message` notices), `ask_question` decisions, and `task.md` stay preserved. Read-only references, stale skills touched `> 80` steps before the checkpoint (`STALE_SKILL_STEP_GAP = 80`), and stale edits `> 120` steps old fold into exact `read / unread` coverage maps and compact outline indices (press `Ctrl+O` to inspect).
 2. **Three Delivery Profiles (`AGY_RECALL_PROFILE`)**:
-   - `balanced` (default): Keeps active code and key decisions inline while folding giant (`> 400` lines / `> 12 KB`) or stale (`> 200` steps old) read-only reference files and distant large skills under a byte shrink guard;
-   - `progressive`: Lean book-style opening for ultra-long multi-compaction sessions that indexes all read-only references and skills to maximize free context headroom;
+   - `progressive` (v4.1.0 default): High-signal single-chunk book-style opening keeping the 2 newest active edits and up to 10 cleaned dialogue entries inline (stripping toolless wait-status chatter and bare Markdown heading collisions) while indexing read-only refs and distant skills;
+   - `balanced`: Wider inline budgets keeping active code, recent small files, and fresh small skills inline while folding giant (`> 400` lines / `> 12 KB`) or stale references/skills;
    - `full`: Classic v3-style eager inline mode for one-variable rollback.
 3. **88% High-Water Single-Shot Nudge**: Tracks live tokens on `PLANNER_RESPONSE` and nudges main sessions at most once per cycle above `450,000` tokens (automatically muted in subagent sessions). Disable with `AGY_RECALL_NUDGE=0` or tune with `AGY_RECALL_HIGH_WATER=460000`.
 
@@ -110,7 +110,7 @@ python -X utf8 ~/.gemini/config/hooks/agy_recall.py --cid 7739f9f1 --search "Ass
 
 1. **Sub-Millisecond Incremental Tail Scan**: `recall_state.json` tracks byte offset and checkpoint state; idle turns `seek` only appended bytes and return `{}` in ~1 ms.
 2. **Capture-First, Then Project**: On a new `CHECKPOINT`, `agy-recall` splices `/fork` ancestors (using CLI `history.jsonl` and Desktop read-only `conversation_summaries.db`), filters self-referential `[swarm] new board message` notices, writes an atomic SHA-256 verified `recall_capture_cp<N>.json`, and projects the profile-scoped opening view. Repeated compactions verify and extend the immutable capture without lossy drift.
-3. **Shrink Guard, Stale-Ref Folding & Two-Layer Deduplication**: Combines native `# User Requests` / `# Parent Agent Messages` delta folding with same-response exact references (preventing long prompts from repeating in §1 and §4). In `balanced` mode, giant read-only docs (`> 400` lines / `> 12 KB`) and stale read-only references (`> 200` steps before the checkpoint, `STALE_REF_STEP_GAP`) fold into the **Unread / Reference File Coverage Map**, while recent small files and small skills stay inline whenever indexing would save `< 1,000 B`.
+3. **Recency Decay, Shrink Guard & Two-Layer Denoising**: Combines native `# User Requests` / `# Parent Agent Messages` delta folding with same-response exact references (preventing long prompts from repeating in §1 and §4). Stale skills (`> 80` steps, `STALE_SKILL_STEP_GAP`), stale edits (`> 120` steps, `STALE_MOD_FILE_STEP_GAP`), and stale read-only references (`> 200` steps, `STALE_REF_STEP_GAP`) fold into compact indices or the **Unread / Reference File Coverage Map**, while fresh tiny items stay inline under the `1,000 B` shrink guard; dialogue cleaning also strips toolless wait-status filler and downgrades bare `#`–`###` headings outside fenced code blocks.
 4. **Anchor-First Packing & Fence Safety**: Embedded code blocks compute dynamic safe backtick fences so nested `SKILL.md` code blocks never break layout. Handoff rules and the Recall CLI card are pinned in Part 1 across `1–4` chunks (`<= 43 KB` each), trimming middle chunks only on extreme overflow so recovery commands and recent dialogue never drop.
 
 ## 512K Live Session Proof & Reproducible Benchmark
@@ -131,15 +131,15 @@ Evaluated end-to-end on a live 512K multi-agent session (861 steps total, 2.33 M
 
 The repository also ships a zero-dependency synthetic benchmark `benchmarks/replay_bench.py` (runs in isolated temp directories without touching live logs). Measured on Python 3.14 / Windows (5-run median build time):
 
-| Synthetic Scenario | `full` (v3-style) | `balanced` (v4 default) | `progressive` | `balanced` vs `full` | Build Time |
+| Synthetic Scenario | `full` (v3-style) | `balanced` | `progressive` (v4.1 default) | `progressive` vs `full` | Build Time |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **1. Heavy Coding + 4.6k-Line Manual + Distant Skill** | 45,798 B (2p) | **34,213 B (1p)** | 20,313 B (1p) | **−25.3%** | 5.8 ms |
-| **2. Tiny Session (Small-Payload Counterexample)** | 2,561 B (1p) | 2,579 B (1p) | 2,568 B (1p) | +0.7% | 1.4 ms |
-| **3. Subagent Auditing `node_modules` (Fallback)** | 5,304 B (1p) | 5,323 B (1p) | 2,616 B (1p) | +0.4% | 1.4 ms |
-| **4. Giant 28 KB Stacktrace + Lossless Cursor** | 4,585 B (1p) | 4,603 B (1p) | 4,592 B (1p) | +0.4% | 1.4 ms |
+| **1. Heavy Coding + 4.6k-Line Manual + Distant Skill** | 45,797 B (2p) | 34,212 B (1p) | **12,309 B (1p)** | **−73.1%** | 6.2 ms |
+| **2. Tiny Session (Small-Payload Counterexample)** | 2,561 B (1p) | 2,579 B (1p) | **2,568 B (1p)** | +0.3% | 1.7 ms |
+| **3. Subagent Auditing `node_modules` (Fallback)** | 5,304 B (1p) | 5,323 B (1p) | **2,616 B (1p)** | **−50.7%** | 1.8 ms |
+| **4. Giant 28 KB Stacktrace + Lossless Cursor** | 4,585 B (1p) | 4,603 B (1p) | **4,592 B (1p)** | +0.2% | 1.6 ms |
 
 - In Scenario 4, `--step` byte-cursor paging losslessly reconstructed **28,838 B** across **3 pages** with an exact SHA-256 match.
-- **Measurement Scope Note**: The synthetic benchmark table measures injected hook payload bytes and local build latency only—not end-to-end model tokens. As Scenario 2 shows, progressive indexing provides no gain on tiny sessions, which is why the default `balanced` profile uses a shrink guard to keep recent small files inline while folding only giant (`> 400` lines / `> 12 KB`) or stale (`> 200` steps old) read-only references.
+- **Measurement Scope Note**: The synthetic benchmark table measures injected hook payload bytes and local build latency only—not end-to-end model tokens. As Scenario 2 shows, progressive indexing provides no gain on tiny sessions (handled cleanly by the shrink guard), whereas in multi-turn coding sessions default `progressive` with recency decay and dialogue denoising shrinks rehydration to a lean single-chunk view.
 
 ```bash
 python -X utf8 benchmarks/replay_bench.py --iterations 5

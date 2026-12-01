@@ -64,12 +64,15 @@ FRESH_CHECKPOINT_MAX_GAP = 8
 LARGE_REF_FILE_LINES = 400
 LARGE_REF_FILE_BYTES = 12_000
 STALE_REF_STEP_GAP = 200
+STALE_SKILL_STEP_GAP = 80
+STALE_MOD_FILE_STEP_GAP = 120
+BUDGET_SKILL_INDEX_BYTES = 2_400
 SKILL_INDEX_MIN_BYTES = 4_500
 SKILL_SHRINK_MIN_SAVINGS = 1_000
 IN_VIEW_DEDUP_MIN_BYTES = 180
 
 DEFAULT_HIGH_WATER_TOKENS = 450_000
-DEFAULT_PROFILE = "balanced"
+DEFAULT_PROFILE = "progressive"
 VALID_PROFILES = ("balanced", "progressive", "full")
 
 CLI_EXPAND_DEFAULT_BYTES = 12_000
@@ -110,12 +113,18 @@ PROFILE_CONFIGS: dict[str, dict[str, Any]] = {
     "progressive": {
         "max_mod_files": 2,
         "max_ref_files": 0,
-        "files_total_bytes": 12_000,
-        "single_file_bytes": 5_500,
+        "files_total_bytes": 6_500,
+        "single_file_bytes": 3_500,
         "artifacts_skills_bytes": 7_500,
         "single_skill_bytes": 3_500,
-        "dialogue_total_bytes": 10_500,
-        "recent_verbatim_turns": 6,
+        "skill_index_bytes": 1_600,
+        "skill_outline_headings": 4,
+        "dialogue_total_bytes": 5_500,
+        "recent_verbatim_turns": 4,
+        "recent_turn_max_bytes": 1_600,
+        "older_turn_max_bytes": 420,
+        "max_dialogue_turns": 10,
+        "episode_index_bytes": 2_600,
         "index_large_ref_files": True,
         "index_all_ref_files": True,
         "index_older_large_skills": True,
@@ -180,6 +189,19 @@ SUBAGENT_MSG_RE = re.compile(
     re.S,
 )
 SUBAGENT_CREATED_RE = re.compile(r'"conversationId"\s*:\s*"([0-9a-fA-F-]{8,64})"')
+BG_TASK_DONE_RE = re.compile(
+    r'\[Message\]\s+timestamp=[^\s]+\s+sender=([^\s]+/task-\d+)(?:\s+priority=[^\s]+)?\s+content=Task id "([^"]+)" finished with result:\s*(.*)',
+    re.S,
+)
+SERVER_RESTART_RE = re.compile(
+    r"All your subagents and background tasks have been stopped due to server restart",
+    re.I,
+)
+WAIT_FILLER_RE = re.compile(
+    r"(?:正在等待|正在等[^\n]{0,30}(?:返回|结果|完成)|等待[^\n]{0,30}(?:返回|结果)|waiting for [^\n]{0,40} to finish)",
+    re.I,
+)
+DIALOGUE_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+)$")
 CMD_PATH_TOKEN_RE = re.compile(r"""(?:["']([^"'\r\n]{3,220})["']|([A-Za-z0-9_./\\~:-]{3,180}))""")
 BACKTICK_RUN_RE = re.compile(r"`+")
 FENCE_LINE_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
@@ -402,6 +424,27 @@ def safe_fence(text: str, min_len: int = 3) -> str:
 def wrap_code_block(body: str, lang: str = "") -> str:
     fence = safe_fence(body, 3)
     return f"{fence}{lang}\n{body}\n{fence}"
+
+
+def downgrade_md_headings(text: str) -> str:
+    """Downgrade Markdown headings outside fenced code blocks so dialogue preserves §1-§4 outline."""
+    out: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for ln in text.splitlines():
+        m_f = FENCE_LINE_RE.match(ln)
+        if m_f:
+            mk = m_f.group(1)
+            if not fence_char:
+                fence_char, fence_len = mk[0], len(mk)
+            elif mk[0] == fence_char and len(mk) >= fence_len and not m_f.group(2).strip():
+                fence_char, fence_len = "", 0
+            out.append(ln)
+            continue
+        if not fence_char:
+            ln = DIALOGUE_HEADING_RE.sub(r"**\2**", ln)
+        out.append(ln)
+    return "\n".join(out)
 
 
 def strip_system_wrapper(content: str) -> str:
@@ -2063,6 +2106,28 @@ def build_rehydration(
                     scontent = str(obj.get("content") or "")
                     if is_recall_system_msg(scontent) or is_nudge_system_msg(scontent):
                         continue
+                    m_bg = BG_TASK_DONE_RE.search(scontent)
+                    if m_bg:
+                        tid = m_bg.group(2).strip()
+                        res_body = re.sub(r"\s*</SYSTEM_MESSAGE>\s*\Z", "", m_bg.group(3)).strip()
+                        res_body = re.sub(r"\n+Log:\s+file://[^\n]+\s*\Z", "", res_body).strip()
+                        m_ec = re.search(r"Command exited with code (\d+)\.", res_body)
+                        new_status = "ERROR" if (m_ec and m_ec.group(1) != "0") else "DONE"
+                        for a_idx in range(len(recent_tool_arcs) - 1, -1, -1):
+                            cstep, gstep, csig, gstatus, gtext = recent_tool_arcs[a_idx]
+                            if gstatus == "RUNNING" and tid in gtext:
+                                recent_tool_arcs[a_idx] = (cstep, step_idx, csig, new_status, res_body)
+                                break
+                        continue
+                    if SERVER_RESTART_RE.search(scontent):
+                        for a_idx in range(len(recent_tool_arcs)):
+                            cstep, gstep, csig, gstatus, gtext = recent_tool_arcs[a_idx]
+                            if gstatus == "RUNNING":
+                                recent_tool_arcs[a_idx] = (cstep, gstep, csig, "STOPPED (server restart)", gtext)
+                        for srec in subagents.values():
+                            if srec.status == "Running":
+                                srec.status = f"Stopped (server restart @ step {step_idx})"
+                        continue
                     m_msg = SUBAGENT_MSG_RE.search(scontent)
                     if m_msg:
                         sender_id = m_msg.group(1).strip()
@@ -2210,16 +2275,30 @@ def build_rehydration(
     # Pre-compute Section 4 kept_turns FIRST so Section 1 can apply same-response exact dedup (context_ref)!
     recent_verbatim_cap = int(pcfg["recent_verbatim_turns"])
     dialogue_budget = int(pcfg["dialogue_total_bytes"])
+    recent_turn_cap_b = int(pcfg.get("recent_turn_max_bytes", RECENT_TURN_MAX_BYTES))
+    older_turn_cap_b = int(pcfg.get("older_turn_max_bytes", OLDER_TURN_MAX_BYTES))
+    max_dialogue_turns = int(pcfg.get("max_dialogue_turns", 40))
     kept_turns: list[str] = []
     verbatim_user_steps_in_sec4: set[int] = set()
     used_turns_b = 0
     for rev_idx, (s_idx, role, entry, raw_t) in enumerate(reversed(dialogue_raw)):
-        is_recent = rev_idx < recent_verbatim_cap
+        is_wait_filler = (
+            role == "assistant"
+            and "(Tools run:" not in entry
+            and len(raw_t) <= 260
+            and bool(WAIT_FILLER_RE.search(raw_t))
+        )
+        if is_wait_filler and rev_idx > 0:
+            continue
+        if len(kept_turns) >= max_dialogue_turns:
+            break
+        is_recent = len(kept_turns) < recent_verbatim_cap
         if is_recent or role in ("user", "fork", "tools"):
-            cap_b = RECENT_TURN_MAX_BYTES if is_recent else 1_100
+            cap_b = recent_turn_cap_b if is_recent else 1_100
             clipped = clip_utf8_head_tail(entry, cap_b, 0.72, "...[turn clipped]...")
         else:
-            clipped = clip_utf8_head_tail(entry, OLDER_TURN_MAX_BYTES, 0.68, "...[earlier report condensed]...")
+            clipped = clip_utf8_head_tail(entry, older_turn_cap_b, 0.68, "...[earlier report condensed]...")
+        clipped = downgrade_md_headings(clipped)
         c_bytes = utf8_len(clipped) + 2
         if used_turns_b + c_bytes > dialogue_budget and kept_turns:
             break
@@ -2346,14 +2425,27 @@ def build_rehydration(
 
     # Section 2C: Range-Aware Active Workspace Files + Unread File Coverage Map (LoopX Progressive + Shrink Guard)
     exclude_non_code = set(skill_touches.keys()) | set(artifact_touches.keys())
-    mod_touches = _select_file_touches(file_touches, exclude_non_code, int(pcfg["max_mod_files"]), modified_only=True)
-    used_file_keys = exclude_non_code | {norm_path_key(ft.path) for ft in mod_touches}
+    all_mod_touches = _select_file_touches(file_touches, exclude_non_code, int(pcfg["max_mod_files"]), modified_only=True)
+    mod_touches = [ft for ft in all_mod_touches if (target_cp - ft.last_step) <= STALE_MOD_FILE_STEP_GAP]
+    stale_mod_touches = [ft for ft in all_mod_touches if (target_cp - ft.last_step) > STALE_MOD_FILE_STEP_GAP]
+    used_file_keys = exclude_non_code | {norm_path_key(ft.path) for ft in all_mod_touches}
     ref_candidates = _select_file_touches(file_touches, used_file_keys, max(8, int(pcfg["max_ref_files"]) + 4), modified_only=False)
 
     inline_refs: list[FileTouch] = []
     indexed_ref_lines: list[str] = []
     files_budget = int(pcfg["files_total_bytes"])
     single_file_cap = int(pcfg["single_file_bytes"])
+
+    for ft in stale_mod_touches:
+        fkey = norm_path_key(ft.path)
+        meta = file_meta_cache.get(fkey) or inspect_file_meta(ft)
+        if meta is None:
+            continue
+        file_meta_cache[fkey] = meta
+        indexed_ref_lines.append(
+            f"- [Mod @ step {ft.last_step} | {meta['total_lines']} lines | sha256:{meta['sha256']}] "
+            f"`{ft.path}` | read: [{format_intervals(meta['read_ranges'])}] | unread: [{format_intervals(meta['unread_ranges'])}]"
+        )
 
     for ft in ref_candidates:
         fkey = norm_path_key(ft.path)
@@ -2380,7 +2472,7 @@ def build_rehydration(
             inline_refs.append(ft)
 
     # Also add any remaining touched files not already shown inline into the Coverage Map (up to budget).
-    shown_keys = {norm_path_key(ft.path) for ft in (*mod_touches, *inline_refs)} | {
+    shown_keys = {norm_path_key(ft.path) for ft in (*all_mod_touches, *inline_refs)} | {
         norm_path_key(ft.path) for ft in ref_candidates
     }
     for fkey, ft in sorted(file_touches.items(), key=lambda kv: kv[1].last_step, reverse=True):
@@ -2462,26 +2554,31 @@ def build_rehydration(
 
         doc_bytes = len(raw_b)
         step_note = f"step {sstep}" if sstep < 90000 else "active"
-        # Apply LoopX Shrink Guard for Skills/Specs (Brain Artifacts stay inline unless over budget)
+        outline_headings = int(pcfg.get("skill_outline_headings", 8))
+        # Apply LoopX Shrink Guard + Recency Filter for Skills/Specs (Brain Artifacts stay inline unless over budget)
         if kind_label == "Skill/Spec":
             is_distant = (target_cp - sstep) > 25 if sstep < 90000 else False
+            is_stale_skill = (target_cp - sstep) > STALE_SKILL_STEP_GAP if sstep < 90000 else False
             want_fold = (
                 bool(pcfg["index_all_skills"])
+                or is_stale_skill
                 or (bool(pcfg["index_older_large_skills"]) and doc_bytes >= SKILL_INDEX_MIN_BYTES and is_distant)
             )
-            outline = extract_markdown_outline(raw_doc)
+            outline = extract_markdown_outline(raw_doc, max_headings=outline_headings)
             idx_line = (
                 f"- [Skill/Spec · {step_note} | {doc_bytes:,} B | sha256:{ssha[:12]}] `{spath}`"
                 + (f" — {outline}" if outline else "")
             )
-            # Shrink guard: only fold if folding saves at least SKILL_SHRINK_MIN_SAVINGS bytes!
-            if want_fold and (doc_bytes - utf8_len(idx_line) >= SKILL_SHRINK_MIN_SAVINGS):
+            # Shrink guard: stale skills fold whenever indexing saves any bytes; fresh skills obey SKILL_SHRINK_MIN_SAVINGS.
+            if (is_stale_skill and doc_bytes > utf8_len(idx_line)) or (
+                want_fold and (doc_bytes - utf8_len(idx_line) >= SKILL_SHRINK_MIN_SAVINGS)
+            ):
                 indexed_skill_lines.append(idx_line)
                 continue
 
         rem_b = docs_budget - used_docs_b
         if rem_b < 700:
-            outline = extract_markdown_outline(raw_doc)
+            outline = extract_markdown_outline(raw_doc, max_headings=outline_headings)
             indexed_skill_lines.append(
                 f"- [{kind_label} · {step_note} | {doc_bytes:,} B | sha256:{ssha[:12]}] `{spath}`"
                 + (f" — {outline}" if outline else "")
@@ -2497,6 +2594,19 @@ def build_rehydration(
         doc_blocks.append(blk)
         used_docs_b += utf8_len(blk) + 2
 
+    # Trim skill index lines to profile budget (sorted_skills is already newest-first)
+    skill_idx_budget = int(pcfg.get("skill_index_bytes", 4_800))
+    kept_skill_idx: list[str] = []
+    used_skill_idx_b = 0
+    for sl in indexed_skill_lines:
+        sb = utf8_len(sl) + 1
+        if used_skill_idx_b + sb > skill_idx_budget and kept_skill_idx:
+            kept_skill_idx.append("- ... [additional skills indexed in capture `/skills`; run `--list /skills`] ...")
+            break
+        kept_skill_idx.append(sl)
+        used_skill_idx_b += sb
+    indexed_skill_lines = kept_skill_idx
+
     # Tier 3 Episode Directory Stubs for earlier episodes not fully covered by verbatim Tier 1
     if len(dialogue_raw) >= recent_verbatim_cap:
         verbatim_cutoff = dialogue_raw[-recent_verbatim_cap][0]
@@ -2504,18 +2614,23 @@ def build_rehydration(
         verbatim_cutoff = target_cp
     else:
         verbatim_cutoff = 0
+    ep_budget = int(pcfg.get("episode_index_bytes", BUDGET_EPISODE_INDEX_BYTES))
     stub_lines: list[str] = []
     used_stub_b = 0
-    for ep in episodes:
+    trimmed_early_eps = False
+    for ep in reversed(episodes):
         if ep.start_step >= verbatim_cutoff and not ep.fork_note:
             continue
         stub = ep.render_stub()
         sb = utf8_len(stub) + 1
-        if used_stub_b + sb > BUDGET_EPISODE_INDEX_BYTES - 420:
-            stub_lines.append("- ... [earliest episode stubs trimmed; run `--list /episodes` for complete TOC] ...")
+        if used_stub_b + sb > ep_budget - 200 and stub_lines:
+            trimmed_early_eps = True
             break
         stub_lines.append(stub)
         used_stub_b += sb
+    stub_lines.reverse()
+    if trimmed_early_eps:
+        stub_lines.insert(0, "- ... [earliest episode stubs trimmed; run `--list /episodes` for complete TOC] ...")
 
     cli_prefix = render_cli_prefix()
     cap_tag = f" | capture_sha256={cap_sha[:12]}"

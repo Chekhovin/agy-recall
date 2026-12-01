@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -223,7 +224,7 @@ def test_end_to_end_rehydration_fork_capture_and_book_cli() -> None:
         assert run_hook_subproc({**payload, "hookEventName": "PostInvocation"}) == {}
         rehyd = run_hook_subproc(payload)
         joined = "\n\n".join(s["systemMessage"]["systemMessage"] for s in rehyd["injectSteps"])
-        assert "[AGY-RECALL v4 | checkpoint=13 | profile=balanced" in joined
+        assert "[AGY-RECALL v4 | checkpoint=13 | profile=progressive" in joined
         assert "Parent constraint: stdlib only" in joined
         assert "Post-fork parent chat must stay isolated" not in joined
         assert "verbatim in native `# User Requests` above" in joined
@@ -494,6 +495,85 @@ def test_self_swarm_notice_ignored_and_stale_ref_indexed() -> None:
         assert "echo ok" in msg_full, "full profile should still inline stale read-only references"
 
 
+def test_v41_bg_task_closure_stale_skill_wait_filler_and_headings() -> None:
+    assert ar.DEFAULT_PROFILE == "progressive"
+    with tempfile.TemporaryDirectory(dir=str(REPO_ROOT)) as td:
+        root = Path(td)
+        ws = root / "ws"
+        ws.mkdir()
+        stale_mod = ws / "legacy_mod.py"
+        stale_mod.write_text("\n".join(f"def legacy_{i}(): return {i}" for i in range(1, 35)), encoding="utf-8")
+        recent_mod = ws / "active_mod.py"
+        recent_mod.write_text("def active_fn():\n    return 'ready'\n", encoding="utf-8")
+        stale_skill = ws / "skills" / "tiny-old" / "SKILL.md"
+        stale_skill.parent.mkdir(parents=True)
+        stale_skill.write_text(
+            "---\nname: tiny-old\n---\n# Tiny Old Skill\n## Step 1\n"
+            + ("Legacy guidance rule line for workflow audit.\n" * 11)
+            + "OLD_SKILL_BODY_MARKER\n",
+            encoding="utf-8",
+        )
+
+        cid = "dddddddd-1111-2222-3333-444444444444"
+        sub_cid = "eeeeeeee-9999-8888-7777-666666666666"
+        logs = root / "antigravity" / "brain" / cid / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        rows = [
+            {"step_index": 0, "created_at": "2026-12-01T01:00:00Z", "type": "USER_INPUT", "content": "<USER_REQUEST>Migrate workflow</USER_REQUEST>"},
+            {"step_index": 2, "created_at": "2026-12-01T01:00:05Z", "type": "PLANNER_RESPONSE", "content": "Reading skill and updating legacy module.", "tool_calls": [
+                {"name": "read_file", "args": {"Path": str(stale_skill)}},
+                {"name": "edit_file", "args": {"Path": str(stale_mod), "Replacement": "def legacy_5(): return 5"}},
+            ]},
+            {"step_index": 3, "created_at": "2026-12-01T01:00:06Z", "type": "GENERIC", "status": "DONE", "content": "Edited"},
+            {"step_index": 135, "created_at": "2026-12-01T01:10:00Z", "type": "USER_INPUT", "content": "<USER_REQUEST>Run verification and update active module</USER_REQUEST>"},
+            {"step_index": 136, "created_at": "2026-12-01T01:10:02Z", "type": "PLANNER_RESPONSE", "content": "Editing active file and launching background tests.", "tool_calls": [
+                {"name": "edit_file", "args": {"Path": str(recent_mod), "Replacement": "def active_fn(): return 'ready'"}},
+                {"name": "invoke_subagent", "args": {"Role": "Verifier", "TypeName": "research", "Prompt": "Check repo"}},
+            ]},
+            {"step_index": 137, "created_at": "2026-12-01T01:10:04Z", "type": "GENERIC", "status": "DONE", "content": f'Created subagent {{"conversationId": "{sub_cid}"}}'},
+            {"step_index": 138, "created_at": "2026-12-01T01:10:06Z", "type": "PLANNER_RESPONSE", "content": "Starting bg job 1.", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "bash -lc 'pytest -q'"}},
+            ]},
+            {"step_index": 139, "created_at": "2026-12-01T01:10:08Z", "type": "GENERIC", "status": "RUNNING", "content": f"Created At: 2026-12-01T09:10:08+08:00\nTool is running as a background task with task id: {cid}/task-9\n"},
+            {"step_index": 140, "created_at": "2026-12-01T01:10:09Z", "type": "PLANNER_RESPONSE", "content": "基础检查已跑完，正在等待冷启动实测结果返回。"},
+            {"step_index": 141, "created_at": "2026-12-01T01:10:12Z", "type": "SYSTEM_MESSAGE", "content": f"[Message] timestamp=2026-12-01T01:10:12Z sender={cid}/task-9 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{cid}/task-9\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nALL_GREEN\nLog: file:///tmp/task-9.log\n"},
+            {"step_index": 142, "created_at": "2026-12-01T01:10:15Z", "type": "PLANNER_RESPONSE", "content": "Starting bg job 2.", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "bash -lc 'sleep 60'"}},
+            ]},
+            {"step_index": 143, "created_at": "2026-12-01T01:10:16Z", "type": "GENERIC", "status": "RUNNING", "content": f"Tool is running as a background task with task id: {cid}/task-12"},
+            {"step_index": 144, "created_at": "2026-12-01T01:10:18Z", "type": "SYSTEM_MESSAGE", "content": "[Message] timestamp=2026-12-01T01:10:18Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart."},
+            {
+                "step_index": 145,
+                "created_at": "2026-12-01T01:10:20Z",
+                "type": "PLANNER_RESPONSE",
+                "content": "## Report Heading\n### Subheading\n```python\n# keep comment\nx = 1\n```\n正在等待最终确认。",
+            },
+            {"step_index": 146, "created_at": "2026-12-01T01:10:30Z", "type": "CHECKPOINT", "content": "# Resuming\n<summary>CP</summary>"},
+        ]
+        full_p = logs / "transcript_full.jsonl"
+        write_jsonl(full_p, rows)
+
+        msg_prog, st_prog = ar.build_rehydration(full_p, up_to_checkpoint_step=146, write_capture=False)
+        assert st_prog["profile"] == "progressive"
+        assert "(RUNNING)" not in msg_prog
+        assert "exit=0" in msg_prog and "ALL_GREEN" in msg_prog
+        assert "STOPPED (server restart)" in msg_prog
+        assert "Stopped (server restart @ step 144)" in msg_prog
+        assert "def active_fn():" in msg_prog
+        assert "def legacy_1():" not in msg_prog and "legacy_mod.py" in msg_prog
+        assert "OLD_SKILL_BODY_MARKER" not in msg_prog and "tiny-old" in msg_prog
+        assert "正在等待冷启动实测结果返回" not in msg_prog
+        assert "正在等待最终确认" in msg_prog
+        assert "**Report Heading**" in msg_prog and "**Subheading**" in msg_prog
+        assert "# keep comment" in msg_prog
+        dial_section = msg_prog.split("### Pre-Compaction Dialogue", 1)[1]
+        assert not any(re.match(r"^#{1,3}\s+", ln) for ln in dial_section.splitlines()[1:] if not ln.startswith("# keep comment"))
+
+        msg_bal, _ = ar.build_rehydration(full_p, up_to_checkpoint_step=146, profile="balanced", write_capture=False)
+        assert "OLD_SKILL_BODY_MARKER" not in msg_bal, "stale skill (>80 steps) must fold even in balanced mode"
+        assert "def legacy_1():" not in msg_bal, "stale modified file (>120 steps) must fold even in balanced mode"
+
+
 if __name__ == "__main__":
     test_utf8_and_anchor_first_packing()
     test_safe_markdown_fence_no_breakout()
@@ -504,4 +584,5 @@ if __name__ == "__main__":
     test_multi_compaction_lossless_capture_continuity()
     test_profile_modes_shrink_progressively()
     test_self_swarm_notice_ignored_and_stale_ref_indexed()
-    print("OK: all agy-recall v4 functional & regression tests passed (9 suites).")
+    test_v41_bg_task_closure_stale_skill_wait_filler_and_headings()
+    print("OK: all agy-recall v4.1 functional & regression tests passed (10 suites).")
