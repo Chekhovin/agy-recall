@@ -65,7 +65,7 @@ LARGE_REF_FILE_LINES = 400
 LARGE_REF_FILE_BYTES = 12_000
 STALE_REF_STEP_GAP = 200
 STALE_SKILL_STEP_GAP = 80
-STALE_MOD_FILE_STEP_GAP = 120
+STALE_MOD_FILE_STEP_GAP = 80
 BUDGET_SKILL_INDEX_BYTES = 2_400
 SKILL_INDEX_MIN_BYTES = 4_500
 SKILL_SHRINK_MIN_SAVINGS = 1_000
@@ -111,12 +111,14 @@ PROFILE_CONFIGS: dict[str, dict[str, Any]] = {
         "index_all_skills": False,
     },
     "progressive": {
-        "max_mod_files": 2,
+        "max_mod_files": 3,
         "max_ref_files": 0,
-        "files_total_bytes": 6_500,
-        "single_file_bytes": 3_500,
+        "files_total_bytes": 8_500,
+        "single_file_bytes": 3_000,
         "artifacts_skills_bytes": 7_500,
         "single_skill_bytes": 3_500,
+        "active_skill_step_gap": 15,
+        "max_active_inline_skills": 1,
         "skill_index_bytes": 1_600,
         "skill_outline_headings": 4,
         "dialogue_total_bytes": 5_500,
@@ -2533,6 +2535,9 @@ def build_rehydration(
     used_docs_b = 0
     docs_budget = int(pcfg["artifacts_skills_bytes"])
     single_doc_cap = int(pcfg["single_skill_bytes"])
+    active_skill_gap = int(pcfg.get("active_skill_step_gap", 0))
+    max_active_inline_skills = int(pcfg.get("max_active_inline_skills", 0))
+    active_inline_skills_used = 0
 
     combined_docs = [("Brain Artifact", p, st, idx) for idx, (p, st) in enumerate(brain_arts)] + [
         ("Skill/Spec", p, st, idx) for idx, (p, st) in enumerate(sorted_skills)
@@ -2555,12 +2560,19 @@ def build_rehydration(
         doc_bytes = len(raw_b)
         step_note = f"step {sstep}" if sstep < 90000 else "active"
         outline_headings = int(pcfg.get("skill_outline_headings", 8))
+        is_hot_active_skill = False
         # Apply LoopX Shrink Guard + Recency Filter for Skills/Specs (Brain Artifacts stay inline unless over budget)
         if kind_label == "Skill/Spec":
             is_distant = (target_cp - sstep) > 25 if sstep < 90000 else False
             is_stale_skill = (target_cp - sstep) > STALE_SKILL_STEP_GAP if sstep < 90000 else False
-            want_fold = (
+            is_hot_active_skill = (
                 bool(pcfg["index_all_skills"])
+                and max_active_inline_skills > 0
+                and active_inline_skills_used < max_active_inline_skills
+                and (sstep >= 90000 or (target_cp - sstep) <= active_skill_gap)
+            )
+            want_fold = (
+                (bool(pcfg["index_all_skills"]) and not is_hot_active_skill)
                 or is_stale_skill
                 or (bool(pcfg["index_older_large_skills"]) and doc_bytes >= SKILL_INDEX_MIN_BYTES and is_distant)
             )
@@ -2593,6 +2605,8 @@ def build_rehydration(
         blk = f"### [{kind_label} · {step_note} | sha256:{ssha[:12]}] `{spath}`\n{wrap_code_block(clipped_doc)}"
         doc_blocks.append(blk)
         used_docs_b += utf8_len(blk) + 2
+        if kind_label == "Skill/Spec" and is_hot_active_skill:
+            active_inline_skills_used += 1
 
     # Trim skill index lines to profile budget (sorted_skills is already newest-first)
     skill_idx_budget = int(pcfg.get("skill_index_bytes", 4_800))
@@ -2661,7 +2675,7 @@ def build_rehydration(
         "2. Inline file excerpts in §2 show **live disk state with exact line numbers & `sha256`** — **do NOT re-run `read_file` on already-mounted line ranges** unless the file changed.\n"
         "3. Large read-only files appear in the **File Coverage Map** with `read` / `unread` line intervals — continue reading unread ranges directly without re-scanning read prefixes.\n"
         "4. Completed `Tool Arcs`, `Decisions`, and `Subagent` reports in §2 already finished before compaction — build on them directly.\n"
-        "5. Never guess folded details: use the Recall CLI below to `--list` TOC, batch `--select` / `--expand`, or page giant steps losslessly with `--step N --offset B`.\n\n"
+        "5. Never guess folded details: for folded Indexed Skills or unread Coverage Map ranges, run `read_file` or Recall CLI (`--list`, `--select`/`--expand`, `--step N --offset B`).\n\n"
         + recall_cli_card
     )
 

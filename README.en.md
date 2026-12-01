@@ -22,7 +22,7 @@ Out of the box, Antigravity's compaction keeps only the ~10 latest prompts and a
 | What Matters | Native `/compact` / Auto-Compaction | With `agy-recall` (`v4.1.0`) |
 | :--- | :--- | :--- |
 | **What survives `/compact`** | High-level summary only; edited line ranges, decisions, and background task results vanish | Saves a SHA-256 verified full local archive; active edits, decisions, subagent findings, and finished background tasks carry straight over across multiple compactions and `/fork` branches |
-| **Long docs & older edits** | Previously read line ranges are forgotten, triggering repeat full-file reads | Recent edits keep exact line numbers; read-only docs, skills unused for `> 80` steps, and edits older than `120` steps fold into a **compact index & read/unread line map** |
+| **Long docs & older edits** | Previously read line ranges are forgotten, triggering repeat full-file reads | Recent edits keep exact line numbers; read-only docs, skills unused for `> 80` steps, and edits older than `80` steps fold into a **compact index & read/unread line map** |
 | **Looking up older details** | Folded steps and multi-kilobyte stacktraces cannot be retrieved intact | Flip back like a book: `--list` for the table of contents, `--select` for sections, `--expand` for step ranges, `--step` to page through giant logs intact, and `--search` for errors |
 | **Everyday speed & overhead** | Zero extra cost | Checks only newly appended log bytes in **~1 ms** on normal turns—no background daemon, no extra tool definitions crowding your window, and **96%+** live cache hit rates |
 
@@ -72,9 +72,9 @@ Copy `agy_recall.py` to `~/.gemini/config/hooks/agy_recall.py` and merge this bl
 
 Once installed, `agy-recall` works quietly across every workspace with zero setup:
 
-- **Full backup on disk, focused context in window**: Right after `/compact` or auto-compaction, the next model turn receives a clean recovery card (press `Ctrl+O` to inspect). Code modified within the last 120 steps (with exact line numbers and file hashes), completed or restart-closed background tasks, real subagent findings (with self-sent board notices filtered out), confirmed prompt choices, and `task.md` stay right in view. Read-only references, skills untouched for over 80 steps, and older edits fold into a tidy outline and read/unread line map.
+- **Full backup on disk, focused context in window**: Right after `/compact` or auto-compaction, the next model turn receives a clean recovery card (press `Ctrl+O` to inspect). Code modified within the last 80 steps (with exact line numbers and file hashes), completed or restart-closed background tasks, real subagent findings (with self-sent board notices filtered out), confirmed prompt choices, and `task.md` stay right in view. Read-only references, skills untouched for over 80 steps, and older edits fold into a tidy outline and read/unread line map.
 - **Three preset modes via `AGY_RECALL_PROFILE`**:
-  - `progressive` (**default**): Leanest single-part handoff—keeps the 2 newest active code edits and up to 10 cleaned dialogue turns inline (stripping "please wait" filler and preventing raw headings from breaking layout) while indexing references and older skills;
+  - `progressive` (**default**): Leanest single-part handoff—keeps the 3 newest active code edits, 1 active skill read within the last 15 steps, and up to 10 cleaned dialogue turns inline (stripping "please wait" filler and preventing raw headings from breaking layout) while indexing references and older skills;
   - `balanced`: Keeps more recent small files and recent small skills inline, folding only large (`> 400` lines / `> 12 KB`) or long-untouched items into the index;
   - `full`: Classic full-inline mode, ready as a one-variable fallback anytime.
 - **One gentle heads-up before the window fills**: Nudges main sessions at most once per cycle past ~88% capacity (`450,000` tokens by default; automatically muted inside subagents). Set `AGY_RECALL_NUDGE=0` to disable or `AGY_RECALL_HIGH_WATER=460000` to adjust.

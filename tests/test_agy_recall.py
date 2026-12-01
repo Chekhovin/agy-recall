@@ -571,7 +571,95 @@ def test_v41_bg_task_closure_stale_skill_wait_filler_and_headings() -> None:
 
         msg_bal, _ = ar.build_rehydration(full_p, up_to_checkpoint_step=146, profile="balanced", write_capture=False)
         assert "OLD_SKILL_BODY_MARKER" not in msg_bal, "stale skill (>80 steps) must fold even in balanced mode"
-        assert "def legacy_1():" not in msg_bal, "stale modified file (>120 steps) must fold even in balanced mode"
+        assert "def legacy_1():" not in msg_bal, "stale modified file (>80 steps) must fold even in balanced mode"
+
+
+def test_v411_active_skill_exemption_and_three_mod_files() -> None:
+    with tempfile.TemporaryDirectory(dir=str(REPO_ROOT)) as td:
+        root = Path(td)
+        ws = root / "ws"
+        ws.mkdir()
+
+        # 3 hot modified files (gap <= 10) + 1 modified file with gap = 90 (> 80 and <= 120)
+        mod1 = ws / "mod_one.py"
+        mod2 = ws / "mod_two.py"
+        mod3 = ws / "mod_three.py"
+        mod_gap90 = ws / "mod_gap90.py"
+        mod1.write_text("def mod_one_marker():\n    return 1\n", encoding="utf-8")
+        mod2.write_text("def mod_two_marker():\n    return 2\n", encoding="utf-8")
+        mod3.write_text("def mod_three_marker():\n    return 3\n", encoding="utf-8")
+        mod_gap90.write_text("def mod_gap90_body_marker():\n    return 90\n", encoding="utf-8")
+
+        # 2 hot skills (> 1,500 B each) within <= 15 steps + 1 mid-age skill at gap = 20 (> 15 and <= 80)
+        s_dir = ws / "skills"
+        sk_hot_new = s_dir / "hot-newest" / "SKILL.md"
+        sk_hot_second = s_dir / "hot-second" / "SKILL.md"
+        sk_mid = s_dir / "mid-age" / "SKILL.md"
+        for p in (sk_hot_new, sk_hot_second, sk_mid):
+            p.parent.mkdir(parents=True, exist_ok=True)
+        sk_hot_new.write_text(
+            "---\nname: hot-newest\n---\n# Hot Newest Skill\n## Rules\n"
+            + ("Active workflow guidance detail line for newest skill.\n" * 35)
+            + "HOT_NEWEST_SKILL_BODY\n",
+            encoding="utf-8",
+        )
+        sk_hot_second.write_text(
+            "---\nname: hot-second\n---\n# Hot Second Skill\n## Rules\n"
+            + ("Second hot skill guidance detail line that should fold.\n" * 35)
+            + "HOT_SECOND_SKILL_BODY\n",
+            encoding="utf-8",
+        )
+        sk_mid.write_text(
+            "---\nname: mid-age\n---\n# Mid Age Skill\n## Rules\n"
+            + ("Mid age skill guidance detail line beyond 15 steps.\n" * 35)
+            + "MID_AGE_SKILL_BODY\n",
+            encoding="utf-8",
+        )
+
+        cid = "abababab-1111-2222-3333-444444444444"
+        logs = root / "antigravity" / "brain" / cid / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        rows = [
+            {"step_index": 0, "created_at": "2026-12-01T02:00:00Z", "type": "USER_INPUT", "content": "<USER_REQUEST>Refactor 3 files with active skill</USER_REQUEST>"},
+            {"step_index": 10, "created_at": "2026-12-01T02:01:00Z", "type": "PLANNER_RESPONSE", "content": "Old edit at gap 90.", "tool_calls": [
+                {"name": "edit_file", "args": {"Path": str(mod_gap90), "Replacement": "def mod_gap90_body_marker(): return 90"}},
+            ]},
+            {"step_index": 11, "created_at": "2026-12-01T02:01:02Z", "type": "GENERIC", "status": "DONE", "content": "OK"},
+            {"step_index": 80, "created_at": "2026-12-01T02:05:00Z", "type": "PLANNER_RESPONSE", "content": "Read mid-age skill at gap 20.", "tool_calls": [
+                {"name": "read_file", "args": {"Path": str(sk_mid)}},
+            ]},
+            {"step_index": 81, "created_at": "2026-12-01T02:05:02Z", "type": "GENERIC", "status": "DONE", "content": "OK"},
+            {"step_index": 90, "created_at": "2026-12-01T02:06:00Z", "type": "PLANNER_RESPONSE", "content": "Read second hot skill at gap 10 and edit 1.", "tool_calls": [
+                {"name": "read_file", "args": {"Path": str(sk_hot_second)}},
+                {"name": "edit_file", "args": {"Path": str(mod1), "Replacement": "def mod_one_marker(): return 1"}},
+            ]},
+            {"step_index": 91, "created_at": "2026-12-01T02:06:02Z", "type": "GENERIC", "status": "DONE", "content": "OK"},
+            {"step_index": 95, "created_at": "2026-12-01T02:07:00Z", "type": "PLANNER_RESPONSE", "content": "Read newest hot skill at gap 5 and edit 2 & 3.", "tool_calls": [
+                {"name": "read_file", "args": {"Path": str(sk_hot_new)}},
+                {"name": "edit_file", "args": {"Path": str(mod2), "Replacement": "def mod_two_marker(): return 2"}},
+                {"name": "edit_file", "args": {"Path": str(mod3), "Replacement": "def mod_three_marker(): return 3"}},
+            ]},
+            {"step_index": 96, "created_at": "2026-12-01T02:07:02Z", "type": "GENERIC", "status": "DONE", "content": "OK"},
+            {"step_index": 100, "created_at": "2026-12-01T02:08:00Z", "type": "CHECKPOINT", "content": "# Resuming\n<summary>CP</summary>"},
+        ]
+        full_p = logs / "transcript_full.jsonl"
+        write_jsonl(full_p, rows)
+
+        msg_prog, st_prog = ar.build_rehydration(full_p, up_to_checkpoint_step=100, profile="progressive", write_capture=False)
+        assert st_prog["profile"] == "progressive"
+        assert "def mod_one_marker():" in msg_prog
+        assert "def mod_two_marker():" in msg_prog
+        assert "def mod_three_marker():" in msg_prog
+        assert "def mod_gap90_body_marker():" not in msg_prog and "mod_gap90.py" in msg_prog
+
+        assert "HOT_NEWEST_SKILL_BODY" in msg_prog
+        assert "HOT_SECOND_SKILL_BODY" not in msg_prog and "hot-second" in msg_prog
+        assert "MID_AGE_SKILL_BODY" not in msg_prog and "mid-age" in msg_prog
+        assert "Indexed Skills/Specs" in msg_prog
+        assert "for folded Indexed Skills or unread Coverage Map ranges, run `read_file`" in msg_prog
+
+        msg_bal, _ = ar.build_rehydration(full_p, up_to_checkpoint_step=100, profile="balanced", write_capture=False)
+        assert "def mod_gap90_body_marker():" not in msg_bal and "mod_gap90.py" in msg_bal
 
 
 if __name__ == "__main__":
@@ -585,4 +673,5 @@ if __name__ == "__main__":
     test_profile_modes_shrink_progressively()
     test_self_swarm_notice_ignored_and_stale_ref_indexed()
     test_v41_bg_task_closure_stale_skill_wait_filler_and_headings()
-    print("OK: all agy-recall v4.1 functional & regression tests passed (10 suites).")
+    test_v411_active_skill_exemption_and_three_mod_files()
+    print("OK: all agy-recall v4.1.1 functional & regression tests passed (11 suites).")

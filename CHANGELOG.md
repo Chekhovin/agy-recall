@@ -2,6 +2,14 @@
 
 All notable changes to **agy-recall** are documented in this file.
 
+## [4.1.1] - 2026-12-01
+
+### Changed
+- **Hot Active Skill Exemption (`active_skill_step_gap = 15`, `max_active_inline_skills = 1`)**: In default `progressive` mode, the single most recently read `SKILL.md` / spec within 15 steps of the checkpoint now stays inline (capped by `single_skill_bytes = 3_500`), while older (`> 15` steps) or additional skills still fold into the compact outline index.
+- **3 Active Modified-File Slots & Tighter Recency (`STALE_MOD_FILE_STEP_GAP = 80`)**: Expanded `progressive` modified-file capacity to handle 3-file edits (`max_mod_files: 2 -> 3`, `files_total_bytes: 6_500 -> 8_500`, `single_file_bytes: 3_500 -> 3_000`) while tightening modified-file staleness from `120` to `80` steps (matching skills).
+- **Explicit Anti-Guessing Opening Protocol**: Updated `pinned_opening` rule #5 to explicitly instruct calling `read_file` or Recall CLI (`--list`, `--select`/`--expand`, `--step N --offset B`) for folded `Indexed Skills` or unread `Coverage Map` ranges.
+- **Expanded Regression Suite**: Added the 11th isolated suite (`test_v411_active_skill_exemption_and_three_mod_files`) covering active-skill exemption, 3-file inline edits, `> 80`-step modified-file folding, and the updated opening protocol.
+
 ## [4.1.0] - 2026-12-01
 
 ### Changed
