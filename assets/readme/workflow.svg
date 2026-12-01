@@ -1,72 +1,75 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="432" viewBox="0 0 1200 432" role="img" aria-labelledby="wf-title wf-desc">
-  <title id="wf-title">agy-recall v4 immutable capture, progressive opening, and lossless recall CLI pipeline</title>
-  <desc id="wf-desc">Shows how agy-recall short-circuits in 1ms on normal turns, writes an immutable SHA-256 checkpoint capture, delivers an anchor-first progressive opening with unread file coverage maps, and serves lossless --list, --select, batch --expand, and byte-cursor --step reads on demand.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="416" viewBox="0 0 1200 416" role="img" aria-labelledby="wf-title wf-desc">
+  <title id="wf-title">agy-recall v4.1 工作流程：平时悄无声息、压缩时留存全档并精简带回、需要细节随时按需翻查</title>
+  <desc id="wf-desc">三步展示 agy-recall 的工作方式：平时对话仅做约 1 毫秒末尾检查；触发压缩时先保存完整本地档案，再把近期关键改动与结论带回新窗口并将旧文件折成目录；后续需要细节时可用命令行按目录、步号或关键词无损翻查。</desc>
 
   <defs>
-    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0B0F17"/>
-      <stop offset="100%" stop-color="#101827"/>
+    <linearGradient id="paper-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FAF6EE"/>
+      <stop offset="100%" stop-color="#F2EBDD"/>
     </linearGradient>
-    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 9 5 L 0 9 z" fill="#38BDF8"/>
+    <marker id="arrow-copper" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#C25934"/>
     </marker>
-    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 9 5 L 0 9 z" fill="#F59E0B"/>
+    <marker id="arrow-steel" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#355C8C"/>
     </marker>
   </defs>
 
-  <rect width="1200" height="432" rx="22" fill="url(#bg-grad)" stroke="#1E293B" stroke-width="2"/>
+  <!-- Warm Archival Vellum Board -->
+  <rect width="1200" height="416" rx="20" fill="url(#paper-bg)" stroke="#D8CFC0" stroke-width="2"/>
 
-  <!-- Top Header -->
-  <g id="header" transform="translate(48, 42)">
-    <text x="0" y="0" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="700">AGY-RECALL v4 · CAPTURE-FIRST PROGRESSIVE PIPELINE</text>
-    <text x="1104" y="0" text-anchor="end" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18">SHA-256 Capture · &lt;= 43 KB/step · Fail-Open "{}"</text>
+  <!-- Top Editorial Header -->
+  <g id="header" transform="translate(48, 44)">
+    <rect x="0" y="-18" width="10" height="22" rx="2" fill="#C25934"/>
+    <text x="20" y="0" fill="#1E252B" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="20" font-weight="800">agy-recall v4.1 · 三步工作流程</text>
+    <text x="1104" y="0" text-anchor="end" fill="#5A636C" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="600">自动留全档 · 精简回重点 · 按需翻旧账</text>
   </g>
 
-  <!-- Stage 1: Tail Scanner -->
-  <g id="stage-scan" transform="translate(48, 76)">
-    <rect width="292" height="164" rx="14" fill="#131C2E" stroke="#334155" stroke-width="1.5"/>
-    <rect x="18" y="18" width="96" height="28" rx="6" fill="#1E293B"/>
-    <text x="66" y="38" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, monospace" font-size="18" font-weight="600">STEP 1</text>
-    <text x="18" y="74" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="22" font-weight="700">Incremental Tail Scan</text>
-    <text x="18" y="106" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="17.5">Seek byte offset (~1 ms)</text>
-    <text x="18" y="136" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, monospace" font-size="17.5">Idle -&gt; "{}" (100% Cache)</text>
+  <!-- Step 1: Everyday Idle Turn -->
+  <g id="step-idle" transform="translate(48, 72)">
+    <rect width="344" height="186" rx="14" fill="#FFFFFF" stroke="#D8CFC0" stroke-width="1.5"/>
+    <rect x="20" y="0" width="96" height="5" rx="2.5" fill="#5A636C"/>
+    <rect x="20" y="20" width="136" height="30" rx="6" fill="#F2ECE1"/>
+    <text x="88" y="41" text-anchor="middle" fill="#4A535C" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="700">01 · IDLE</text>
+    <text x="20" y="84" fill="#1E252B" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="23" font-weight="800">1. 平时悄无声息</text>
+    <text x="20" y="122" fill="#4A535C" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18.5">每次提问只看日志末尾有无压缩</text>
+    <text x="20" y="154" fill="#355C8C" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18.5" font-weight="700">约 1 ms 放行，不拖慢也不破缓存</text>
   </g>
 
   <!-- Connector 1 -> 2 -->
-  <path d="M 340 158 L 384 158" stroke="#F59E0B" stroke-width="2.5" marker-end="url(#arrow-amber)"/>
-  <text x="362" y="144" text-anchor="middle" fill="#F59E0B" font-family="ui-monospace, SFMono-Regular, monospace" font-size="18" font-weight="700">CP!</text>
+  <path d="M 396 165 L 422 165" stroke="#C25934" stroke-width="2.5" marker-end="url(#arrow-copper)"/>
 
-  <!-- Stage 2: Immutable Capture + Progressive Projection -->
-  <g id="stage-extract" transform="translate(392, 76)">
-    <rect width="400" height="164" rx="14" fill="#131C2E" stroke="#F59E0B" stroke-width="1.5"/>
-    <rect x="18" y="18" width="218" height="28" rx="6" fill="#451A03"/>
-    <text x="127" y="38" text-anchor="middle" fill="#FBBF24" font-family="ui-monospace, SFMono-Regular, monospace" font-size="17" font-weight="600">IMMUTABLE CAPTURE</text>
-    <text x="18" y="74" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="22" font-weight="700">Capture + Progressive View</text>
-    <text x="18" y="106" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="17.5">1. Save recall_capture_cpN.json (SHA-256)</text>
-    <text x="18" y="136" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="17.5">2. Inline hot state + Unread Coverage Map</text>
+  <!-- Step 2: On Compaction -->
+  <g id="step-compact" transform="translate(428, 72)">
+    <rect width="344" height="186" rx="14" fill="#FFFFFF" stroke="#C25934" stroke-width="2"/>
+    <rect x="20" y="0" width="128" height="5" rx="2.5" fill="#C25934"/>
+    <rect x="20" y="20" width="166" height="30" rx="6" fill="#FCEEE8"/>
+    <text x="103" y="41" text-anchor="middle" fill="#C25934" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="700">02 · COMPACT</text>
+    <text x="20" y="84" fill="#1E252B" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="23" font-weight="800">2. 留全档、带回重点</text>
+    <text x="20" y="122" fill="#4A535C" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18.5">先存完整本地档案；新窗口只带回</text>
+    <text x="20" y="154" fill="#C25934" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18.5" font-weight="700">近期改码与决定，旧文件留目录</text>
   </g>
 
   <!-- Connector 2 -> 3 -->
-  <path d="M 792 158 L 836 158" stroke="#38BDF8" stroke-width="2.5" marker-end="url(#arrow-cyan)"/>
+  <path d="M 776 165 L 802 165" stroke="#355C8C" stroke-width="2.5" marker-end="url(#arrow-steel)"/>
 
-  <!-- Stage 3: Anchor-First Multi-step Packer -->
-  <g id="stage-inject" transform="translate(844, 76)">
-    <rect width="308" height="164" rx="14" fill="#0F293E" stroke="#38BDF8" stroke-width="1.5"/>
-    <rect x="18" y="18" width="160" height="28" rx="6" fill="#0C4A6E"/>
-    <text x="98" y="38" text-anchor="middle" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, monospace" font-size="17" font-weight="600">INJECTSTEPS[]</text>
-    <text x="18" y="74" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="22" font-weight="700">Anchor-First Pack</text>
-    <text x="18" y="106" fill="#BAE6FD" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="17.5">1-4 chunks · safe fences</text>
-    <text x="18" y="136" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, monospace" font-size="17">CLI card pinned in Part 1</text>
+  <!-- Step 3: On-Demand Lookup -->
+  <g id="step-recall" transform="translate(808, 72)">
+    <rect width="344" height="186" rx="14" fill="#FFFFFF" stroke="#355C8C" stroke-width="2"/>
+    <rect x="20" y="0" width="128" height="5" rx="2.5" fill="#355C8C"/>
+    <rect x="20" y="20" width="156" height="30" rx="6" fill="#EBF1F8"/>
+    <text x="98" y="41" text-anchor="middle" fill="#355C8C" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="700">03 · RECALL</text>
+    <text x="20" y="84" fill="#1E252B" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="23" font-weight="800">3. 需要细节随时翻查</text>
+    <text x="20" y="122" fill="#4A535C" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18.5">平时不占工具空间，想看哪段旧账</text>
+    <text x="20" y="154" fill="#355C8C" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18.5" font-weight="700">按目录、步号或关键词无损调出</text>
   </g>
 
-  <!-- Bottom Bar: Book-Style Lossless Recall CLI -->
-  <g id="stage-recall" transform="translate(48, 268)">
-    <rect width="1104" height="122" rx="14" fill="#0F172A" stroke="#26354D" stroke-width="1.5"/>
-    <circle cx="34" cy="38" r="7" fill="#38BDF8"/>
-    <text x="54" y="45" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="21" font-weight="700">Book-Style Lossless Archive Recall CLI</text>
-    <text x="458" y="45" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">(0 resident schema tokens · spans /fork ancestors)</text>
-    <text x="54" y="80" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17.5">--list [PTR] --depth 2   |   --select /subagents/0 --select /files   |   --expand 10-15,42</text>
-    <text x="54" y="106" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17.5">--step N --offset 0 --page-bytes 12000 --format json   |   --search "KEY" --errors-only</text>
+  <!-- Bottom Slate Ink CLI Card -->
+  <g id="cli-drawer" transform="translate(48, 282)">
+    <rect width="1104" height="98" rx="14" fill="#1E252B"/>
+    <rect x="0" y="18" width="6" height="62" rx="3" fill="#C25934"/>
+    <text x="28" y="40" fill="#FAF6EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="20" font-weight="700">翻书回查命令</text>
+    <text x="166" y="40" fill="#B6C0C9" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">（压缩后自动附在首屏顶部，复制即用，支持跨 /fork 分支寻回）</text>
+    <text x="28" y="76" fill="#9BC0EB" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18.5" font-weight="600">--list 看目录   ·   --select /files 读分区   ·   --expand 10-15 翻历史   ·   --step 84 / --search 查报错</text>
   </g>
 </svg>

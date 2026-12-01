@@ -3,34 +3,34 @@
 </p>
 
 <p align="center">
-  <img src="./assets/readme/hero.png" width="100%" alt="agy-recall v4: Immutable captures, progressive post-compaction rehydration, /fork lineage tracking, and book-style lossless archive recall for Antigravity">
+  <img src="./assets/readme/hero.png" width="100%" alt="agy-recall v4.1: Automatic archive snapshots, focused context recovery, and book-style history lookup for Antigravity">
 </p>
 
 <p align="center">
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-0EA5E9?style=flat-square" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/Python-3.10%2B%20Stdlib-38BDF8?style=flat-square" alt="Python 3.10+ Stdlib Only">
-  <img src="https://img.shields.io/badge/Antigravity-CLI%20%26%20Desktop%202.0-F59E0B?style=flat-square" alt="Antigravity CLI and Desktop 2.0">
-  <a href="./.github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-Linux%20%7C%20macOS%20%7C%20Windows-10B981?style=flat-square" alt="Cross-platform CI"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-C25934?style=flat-square" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/Python-3.10%2B%20Stdlib-355C8C?style=flat-square" alt="Python 3.10+ Stdlib Only">
+  <img src="https://img.shields.io/badge/Antigravity-CLI%20%26%20Desktop%202.0-1E252B?style=flat-square" alt="Antigravity CLI and Desktop 2.0">
+  <a href="./.github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-Linux%20%7C%20macOS%20%7C%20Windows-4A7C59?style=flat-square" alt="Cross-platform CI"></a>
 </p>
 
-**agy-recall** is a zero-dependency global `PreInvocation` hook and book-style on-demand archive recall CLI for Antigravity (`agy` CLI and Desktop 2.0). After manual `/compact` or automatic 512K compaction, it first saves an immutable SHA-256 structured capture, then injects a high-signal opening view with unread file coverage maps alongside zero-overhead `--list` / `--select` / `--expand` / `--step` / `--search` recall commands. Verified in a real 512K auto-compacted 861-step coding session, it compressed active context down to **12.1%** of the window (`61.8K tokens`), achieved **0 redundant blind re-reads** across 39 post-compaction file reads, and sustained a **96.22%** post-rehydration Prompt Cache hit rate.
+**agy-recall** is a zero-dependency memory hook and on-demand history lookup tool for Antigravity (`agy` CLI and Desktop 2.0). Whenever a session runs `/compact` or hits automatic 512K compaction, it saves a full local snapshot first, brings back only the active code edits, confirmed decisions, and task list you actually need right now, and lets you flip back to any earlier detail like a book. Tested on a real 861-step coding session, it kept post-compaction context down to **12.1%** of the 512K window (`61.8K tokens`), hit **0 redundant re-reads** across 39 subsequent file reads, and sustained a **96.22%** prompt cache hit rate.
 
-## What Problem Does It Solve?
+## Why agy-recall?
 
-When Antigravity compacts a session, the native `CHECKPOINT` retains only the ~10 most recent user prompts plus a high-level summary: modified code line ranges, command exit codes, confirmed `ask_question` decisions, subagent verification reports, session `task.md` checklists, and pre-`/fork` constraints all disappear. Conversely, dumping every historical file and distant reference document inline wastes context budget and crowds out active code.
+Out of the box, Antigravity's compaction keeps only the ~10 latest prompts and a rough summary—dropping edited line numbers, command exit codes, confirmed answers, subagent findings, session `task.md` checklists, and context from before a `/fork`. Dumping every old file back in full is no better: stale docs quickly eat up the fresh window.
 
-| Dimension | Native `/compact` / Auto-Compaction | With `agy-recall` v4 (`v4.1.0`) |
+| What Matters | Native `/compact` / Auto-Compaction | With `agy-recall` (`v4.1.0`) |
 | :--- | :--- | :--- |
-| **Idle Turn Overhead** | 0 | **~1 ms byte-offset tail scan returning `{}`, zero prefix jitter (96%+ live cache hit rate)** |
-| **48 KiB Host Limit & Fences** | Oversized injections truncate; nested code blocks break | **Anchor-first packing pins protocol & CLI in Part 1; default `progressive` stays compact in 1 chunk (`1–4` parts `<= 43 KB`)** |
-| **Immutable Capture & Multi-CP** | Repeated summaries erode early constraints | Saves SHA-256 `recall_capture_cp<N>.json` for lossless multi-compaction and `/fork` continuity |
-| **Giant / Stale Files, Skills & Recency** | Inspected ranges disappear; stale docs bloat opener | Hot modified code (`≤ 120` steps) carries line numbers + `sha256`; read-only refs, `> 80`-step skills & `> 120`-step edits fold into **coverage maps / index** |
-| **Subagents, Bg Tasks, Swarm & Decisions** | Subagent bodies, async exits & decisions go stale | Closes async `Task id ... finished` and `server restart` arcs (zero fake `RUNNING`); filters self `[swarm]` noise & wait filler |
-| **Deep & Giant-Step Recall** | Folded steps & >5 KB tracebacks cannot be read intact | **Book-style CLI**: `--list` TOC, batch `--select`/`--expand`, lossless byte-cursor `--step` & `--search` |
+| **What survives `/compact`** | High-level summary only; edited line ranges, decisions, and background task results vanish | Saves a SHA-256 verified full local archive; active edits, decisions, subagent findings, and finished background tasks carry straight over across multiple compactions and `/fork` branches |
+| **Long docs & older edits** | Previously read line ranges are forgotten, triggering repeat full-file reads | Recent edits keep exact line numbers; read-only docs, skills unused for `> 80` steps, and edits older than `120` steps fold into a **compact index & read/unread line map** |
+| **Looking up older details** | Folded steps and multi-kilobyte stacktraces cannot be retrieved intact | Flip back like a book: `--list` for the table of contents, `--select` for sections, `--expand` for step ranges, `--step` to page through giant logs intact, and `--search` for errors |
+| **Everyday speed & overhead** | Zero extra cost | Checks only newly appended log bytes in **~1 ms** on normal turns—no background daemon, no extra tool definitions crowding your window, and **96%+** live cache hit rates |
 
-## Quick Install
+## 30-Second Install & Quick Start
 
-Requires only the Python 3.10+ standard library—no third-party packages—on Windows, macOS, and Linux.
+### 1. Install in Three Lines
+
+Uses only the Python 3.10+ standard library—zero third-party packages—on Windows, macOS, and Linux:
 
 ```bash
 git clone https://github.com/Chekhovin/agy-recall.git
@@ -38,9 +38,9 @@ cd agy-recall
 python install.py
 ```
 
-`install.py` copies `agy_recall.py` to `~/.gemini/config/hooks/agy_recall.py` and non-destructively merges the `agy-recall` entry into `~/.gemini/config/hooks.json` while preserving your existing hooks (automatically migrating any legacy `post-compact-rehydrate` entry, active immediately without restarting Antigravity).
+`install.py` copies `agy_recall.py` to `~/.gemini/config/hooks/agy_recall.py` and merges its entry into `~/.gemini/config/hooks.json` without touching your other hooks (automatically cleaning up any legacy hook entry, live immediately with no restart required).
 
-Verify health or uninstall anytime:
+Run a health check or uninstall anytime:
 
 ```bash
 python install.py --check
@@ -50,7 +50,7 @@ python install.py --uninstall
 <details>
 <summary>Manual <code>~/.gemini/config/hooks.json</code> setup (without installer)</summary>
 
-Copy `agy_recall.py` to `~/.gemini/config/hooks/agy_recall.py` and merge the following block into `~/.gemini/config/hooks.json` (use `python3` on macOS / Linux if needed):
+Copy `agy_recall.py` to `~/.gemini/config/hooks/agy_recall.py` and merge this block into `~/.gemini/config/hooks.json` (replace `python` with `python3` on macOS / Linux if needed):
 
 ```json
 {
@@ -68,99 +68,91 @@ Copy `agy_recall.py` to `~/.gemini/config/hooks/agy_recall.py` and merge the fol
 ```
 </details>
 
-## Usage & On-Demand Archive Recall
+### 2. What Happens Automatically
 
-### Automatic Rehydration & Delivery Profiles
+Once installed, `agy-recall` works quietly across every workspace with zero setup:
 
-Once installed, `agy-recall` runs transparently across every workspace:
+- **Full backup on disk, focused context in window**: Right after `/compact` or auto-compaction, the next model turn receives a clean recovery card (press `Ctrl+O` to inspect). Code modified within the last 120 steps (with exact line numbers and file hashes), completed or restart-closed background tasks, real subagent findings (with self-sent board notices filtered out), confirmed prompt choices, and `task.md` stay right in view. Read-only references, skills untouched for over 80 steps, and older edits fold into a tidy outline and read/unread line map.
+- **Three preset modes via `AGY_RECALL_PROFILE`**:
+  - `progressive` (**default**): Leanest single-part handoff—keeps the 2 newest active code edits and up to 10 cleaned dialogue turns inline (stripping "please wait" filler and preventing raw headings from breaking layout) while indexing references and older skills;
+  - `balanced`: Keeps more recent small files and recent small skills inline, folding only large (`> 400` lines / `> 12 KB`) or long-untouched items into the index;
+  - `full`: Classic full-inline mode, ready as a one-variable fallback anytime.
+- **One gentle heads-up before the window fills**: Nudges main sessions at most once per cycle past ~88% capacity (`450,000` tokens by default; automatically muted inside subagents). Set `AGY_RECALL_NUDGE=0` to disable or `AGY_RECALL_HIGH_WATER=460000` to adjust.
 
-1. **Progressive Opening Injection**: On the next model invocation after `/compact` or auto-compaction, `agy-recall` injects `[AGY-RECALL v4 | checkpoint=N | profile=progressive | capture_sha256=...]`. Hot modified files (`≤ 120` steps, with exact line numbers and `sha256`), closed tool arcs (backfilling async background task `finished` results and `server restart` states), real subagent conclusions (filtering out self-sender `[swarm] new board message` notices), `ask_question` decisions, and `task.md` stay preserved. Read-only references, stale skills touched `> 80` steps before the checkpoint (`STALE_SKILL_STEP_GAP = 80`), and stale edits `> 120` steps old fold into exact `read / unread` coverage maps and compact outline indices (press `Ctrl+O` to inspect).
-2. **Three Delivery Profiles (`AGY_RECALL_PROFILE`)**:
-   - `progressive` (v4.1.0 default): High-signal single-chunk book-style opening keeping the 2 newest active edits and up to 10 cleaned dialogue entries inline (stripping toolless wait-status chatter and bare Markdown heading collisions) while indexing read-only refs and distant skills;
-   - `balanced`: Wider inline budgets keeping active code, recent small files, and fresh small skills inline while folding giant (`> 400` lines / `> 12 KB`) or stale references/skills;
-   - `full`: Classic v3-style eager inline mode for one-variable rollback.
-3. **88% High-Water Single-Shot Nudge**: Tracks live tokens on `PLANNER_RESPONSE` and nudges main sessions at most once per cycle above `450,000` tokens (automatically muted in subagent sessions). Disable with `AGY_RECALL_NUDGE=0` or tune with `AGY_RECALL_HIGH_WATER=460000`.
+### 3. Look Up Earlier History Like a Book
 
-### On-Demand Archive Recall CLI (Zero Resident Schema Tokens)
-
-No persistent MCP server is registered, keeping idle tool-schema token tax at zero. Pinned at the top of Part 1, the Recall CLI card supplies copy-ready commands for the active session (accepting full IDs or 8-char prefixes across `/fork` ancestors, with optional `--format json`):
+Nothing runs in the background or registers persistent tools in your prompt. Instead, the top of every recovery card includes copy-ready lookup commands for the current session (accepting full IDs or 8-char prefixes across `/fork` parents, plus `--format json` when needed):
 
 ```bash
-# 1. Unknown structure? Inspect the structured TOC (JSON Pointers, types, counts, byte sizes)
+# 1. Browse the table of contents: see saved sections, file entries, item counts, and sizes
 python -X utf8 ~/.gemini/config/hooks/agy_recall.py --cid 7739f9f1 --list --depth 2
 
-# 2. Known pointers? Batch-select multiple sections in one call (optional --capture-sha256 digest pin)
+# 2. Read specific sections in one go (add --capture-sha256 to pin an exact snapshot hash)
 python -X utf8 ~/.gemini/config/hooks/agy_recall.py --cid 7739f9f1 --select /subagents/0 --select /decisions/0
 
-# 3. Batch-expand multiple step ranges across /fork ancestors
+# 3. Open exact step ranges across the session and any /fork parent branches
 python -X utf8 ~/.gemini/config/hooks/agy_recall.py --cid 7739f9f1 --expand 10-15,42,60-65
 
-# 4. 100% lossless byte-cursor paging for giant steps (emits next_command & eof; removes legacy 5 KB cap)
+# 4. Page through a giant single step without losing a single byte
 python -X utf8 ~/.gemini/config/hooks/agy_recall.py --cid 7739f9f1 --step 84 --offset 0 --page-bytes 12000
 
-# 5. Filtered archive search (--type USER|ASSISTANT|TOOL|SUBAGENT, --errors-only, --order oldest)
+# 5. Search history by keyword or regex (filter with --errors-only or --type USER|ASSISTANT|TOOL|SUBAGENT)
 python -X utf8 ~/.gemini/config/hooks/agy_recall.py --cid 7739f9f1 --search "AssertionError" --errors-only --order oldest
 ```
 
 ## How It Works
 
 <p align="center">
-  <img src="./assets/readme/workflow.svg" width="100%" alt="agy-recall v4 pipeline: 1ms tail scan, immutable SHA-256 capture, progressive opening with unread coverage map, anchor-first packing, and book-style CLI">
+  <img src="./assets/readme/workflow.svg" width="100%" alt="agy-recall v4.1 three-step workflow: 1. Quiet ~1 ms check on normal turns → 2. Full local snapshot plus focused recovery on compaction → 3. Lossless on-demand lookup by TOC, step range, or keyword">
 </p>
 
-1. **Sub-Millisecond Incremental Tail Scan**: `recall_state.json` tracks byte offset and checkpoint state; idle turns `seek` only appended bytes and return `{}` in ~1 ms.
-2. **Capture-First, Then Project**: On a new `CHECKPOINT`, `agy-recall` splices `/fork` ancestors (using CLI `history.jsonl` and Desktop read-only `conversation_summaries.db`), filters self-referential `[swarm] new board message` notices, writes an atomic SHA-256 verified `recall_capture_cp<N>.json`, and projects the profile-scoped opening view. Repeated compactions verify and extend the immutable capture without lossy drift.
-3. **Recency Decay, Shrink Guard & Two-Layer Denoising**: Combines native `# User Requests` / `# Parent Agent Messages` delta folding with same-response exact references (preventing long prompts from repeating in §1 and §4). Stale skills (`> 80` steps, `STALE_SKILL_STEP_GAP`), stale edits (`> 120` steps, `STALE_MOD_FILE_STEP_GAP`), and stale read-only references (`> 200` steps, `STALE_REF_STEP_GAP`) fold into compact indices or the **Unread / Reference File Coverage Map**, while fresh tiny items stay inline under the `1,000 B` shrink guard; dialogue cleaning also strips toolless wait-status filler and downgrades bare `#`–`###` headings outside fenced code blocks.
-4. **Anchor-First Packing & Fence Safety**: Embedded code blocks compute dynamic safe backtick fences so nested `SKILL.md` code blocks never break layout. Handoff rules and the Recall CLI card are pinned in Part 1 across `1–4` chunks (`<= 43 KB` each), trimming middle chunks only on extreme overflow so recovery commands and recent dialogue never drop.
+1. **Quiet on normal turns**: `agy-recall` remembers where it last stopped in the session log and checks only newly written bytes. When no compaction happened, it returns `{}` in **~1 ms**, keeping responses fast and your prompt cache untouched.
+2. **Save everything first, bring back what matters**: When a new compaction point appears, it stitches any `/fork` parent history together and writes a SHA-256 verified snapshot (`recall_capture_cp<N>.json`) to disk first—so even repeated compactions never degrade earlier context. It then builds a focused handoff: tiny recent files stay inline when indexing wouldn't save 1 KB, duplicate long prompts and waiting chatter are cleaned up, and lookup commands stay pinned at the very top of Part 1 (split cleanly at `<= 43 KB` per part with safe nested code fences so the host's 48 KiB limit never clips anything).
+3. **Look up any detail on demand**: Reference manuals, older skills, earlier subagent reports, and giant stacktraces stay 100% intact inside the local snapshot, ready to pull up on demand via `--list`, `--select`, `--expand`, `--step`, or `--search`.
 
-## 512K Live Session Proof & Reproducible Benchmark
+## Real-World Results & Benchmarks
 
-### Real-World 512K Auto-Compaction Verification (861 Steps @ CP585)
+### Live 512K Coding Session (861 Steps)
 
-Evaluated end-to-end on a live 512K multi-agent session (861 steps total, 2.33 MB `transcript_full.jsonl`, auto-compacted at `step=585` upon reaching `513,436 tokens`):
+Measured end-to-end on a real multi-agent coding session (861 steps total, `2.33 MB` log, auto-compacted at `step=585` upon reaching `513,436 tokens`):
 
-| Verification Dimension | Live Measurement (861-Step Session @ `cp=585`) | Takeaway |
+| What We Measured | Live Session Numbers (861 Steps @ Step 585 Compaction) | Practical Outcome |
 | :--- | :--- | :--- |
-| **Immutable Capture & Dual-Chunk Injection** | `recall_capture_cp585.json` saved `81,453 B`; projected into `part=1/2` (`41,034 B`) + `part=2/2` (`20,915 B`, total `61,949 B`) | **Zero truncation** (both chunks `< 43 KB` ceiling) |
-| **Context Window Reduction** | `513,436 tokens` → `33,683` cold start → **`61,810 tokens` with rehydration** (**`12.1%`** of 512K window) | **`88.0%` context reduction** with full working state |
-| **Zero Redundant File Re-Reads** | Across **39** post-compaction `read_file` calls, **`0` redundant re-reads** of mounted line ranges (only read unmounted gap lines `65–160` on a partially inline file) | **Zero wasted file-read round-trips** |
-| **Cross-Compaction CLI Recall** | A single `--search` call nearly 200 steps after compaction pinpointed pre-compaction environment definitions from `step=581/584` | **On-demand archive recall verified in production** |
-| **Idempotency & Prompt Cache Hit Rate** | Injected once with 0 duplicate fires or errors across 77 subsequent turns; weighted Prompt Cache hit rate reached **`96.01%`** across all 78 post-compaction turns (**`96.22%`** across 77 post-rehydration turns, peaking at **`99.19%`** over 46 consecutive zero-rebuild turns, and **`97.64%`** excluding a single 48-minute idle TTL expiry) | **Fully idempotent with zero prefix thrashing** |
+| **Window space saved** | `513,436 tokens` → **`61,810 tokens` after recovery** (**`12.1%`** of the 512K window); `81,453 B` saved locally, delivered cleanly in 2 parts (`41,034 B` + `20,915 B`) | **`88.0%` of the window freed** with zero truncation |
+| **No repeat file re-reads** | Across **39** post-compaction `read_file` calls, **`0` repeat reads** of already-restored line ranges (only read the unmounted middle lines `65–160` once) | **Zero wasted file-read round-trips** |
+| **Looking up old details later** | Nearly 200 steps after compaction, one `--search` call pinpointed pre-compaction env definitions from `step=581/584` | **Instant recall across compaction boundaries** |
+| **Stability & prompt cache** | Fired once with 0 duplicate triggers or errors across 77 later turns; **`96.22%`** cache hit rate over 77 post-recovery turns (**`96.01%`** across all 78 turns, peaking at **`99.19%`** across 46 straight turns) | **Fires once cleanly without thrashing cache** |
 
-### Reproducible Synthetic Benchmark (replay_bench.py)
+### Reproducible Local Benchmark (v4.1.0)
 
-The repository also ships a zero-dependency synthetic benchmark `benchmarks/replay_bench.py` (runs in isolated temp directories without touching live logs). Measured on Python 3.14 / Windows (5-run median build time):
+`benchmarks/replay_bench.py` runs four sanitized scenarios in isolated temp folders without touching your local sessions. Measured on Python 3.14 / Windows (5-run median):
 
-| Synthetic Scenario | `full` (v3-style) | `balanced` | `progressive` (v4.1 default) | `progressive` vs `full` | Build Time |
+| Scenario | `full` | `balanced` | `progressive` (v4.1 default) | `progressive` vs `full` | Build Time |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **1. Heavy Coding + 4.6k-Line Manual + Distant Skill** | 45,797 B (2p) | 34,212 B (1p) | **12,309 B (1p)** | **−73.1%** | 6.2 ms |
-| **2. Tiny Session (Small-Payload Counterexample)** | 2,561 B (1p) | 2,579 B (1p) | **2,568 B (1p)** | +0.3% | 1.7 ms |
-| **3. Subagent Auditing `node_modules` (Fallback)** | 5,304 B (1p) | 5,323 B (1p) | **2,616 B (1p)** | **−50.7%** | 1.8 ms |
-| **4. Giant 28 KB Stacktrace + Lossless Cursor** | 4,585 B (1p) | 4,603 B (1p) | **4,592 B (1p)** | +0.2% | 1.6 ms |
+| **1. Heavy coding + 4,600-line manual + old skill** | 45,797 B (2p) | 34,212 B (1p) | **12,309 B (1p)** | **−73.1%** | 6.2 ms |
+| **2. Short session (tiny files kept directly inline)** | 2,561 B (1p) | 2,579 B (1p) | **2,568 B (1p)** | +0.3% | 1.7 ms |
+| **3. Subagent auditing `node_modules`** | 5,304 B (1p) | 5,323 B (1p) | **2,616 B (1p)** | **−50.7%** | 1.8 ms |
+| **4. 28 KB stacktrace + lossless paged lookup** | 4,585 B (1p) | 4,603 B (1p) | **4,592 B (1p)** | +0.2% | 1.6 ms |
 
-- In Scenario 4, `--step` byte-cursor paging losslessly reconstructed **28,838 B** across **3 pages** with an exact SHA-256 match.
-- **Measurement Scope Note**: The synthetic benchmark table measures injected hook payload bytes and local build latency only—not end-to-end model tokens. As Scenario 2 shows, progressive indexing provides no gain on tiny sessions (handled cleanly by the shrink guard), whereas in multi-turn coding sessions default `progressive` with recency decay and dialogue denoising shrinks rehydration to a lean single-chunk view.
+- In Scenario 4, paging with `--step` across **3 pages** reassembled all **28,838 B** of the raw traceback with an exact SHA-256 byte-for-byte match.
+- **What these numbers mean**: This benchmark measures injected payload size and local script build time—not total end-to-end model token spend. As Scenario 2 shows, turning tiny files into an index saves nothing on very short chats, so `agy-recall` keeps them directly inline; on heavy multi-turn sessions (Scenarios 1 & 3), default `progressive` trims the handoff into one compact part.
 
 ```bash
 python -X utf8 benchmarks/replay_bench.py --iterations 5
 ```
 
-## Caveats & Timing Boundaries
+## Limitations & Timing
 
-- **Manual `/compact` vs. Mid-Turn Auto-Compaction**: Antigravity currently exposes no standalone `PostCompact` hook event. Manual `/compact` writes `CHECKPOINT` first so your next message receives **zero-lag** full rehydration; during mid-turn auto-compaction, the host runs `PreInvocation` before writing `CHECKPOINT` and immediately invokes the model once on the native summary, then full rehydration lands automatically on the next tool iteration or follow-up prompt.
-- **Strict Fail-Open**: Any malformed log line, permission restriction, or unexpected exception falls back to `{}` with exit code `0` so your session never stalls.
+- **Manual `/compact` vs. mid-turn auto-compaction**: Antigravity does not yet expose a separate post-compaction hook event. After manual `/compact`, your very next message gets full recovery **immediately**; when auto-compaction triggers mid-turn, the host runs hooks before writing the compaction record and calls the model once on the built-in summary, then full recovery lands automatically on the next tool step or follow-up message.
+- **Fail-open by design**: If a log file is truncated, unreadable, or times out, `agy-recall` quietly outputs `{}` and exits `0` so it never blocks your chat.
 
-## Credits & Inspiration
+## Acknowledgments
 
-- Built upon **[Antigravity CLI Post-Compact Rehydration & Cross-`/fork` Lineage (AGY压缩后无损回水与跨 /fork 溯源方案)](https://agy-rehydrate.pages.dev/)**, which established the `PreInvocation` byte-offset tail scan, `/fork` ancestor splicing, and multi-step UTF-8 chunking foundation.
-- v4 immutable captures, book-style progressive recall (`--list` / batch `--select` / byte-cursor paging), shrink guards, same-response references, and honest counterexample disclosure draw directly from **[LoopX Context Delivery ("Agent 读上下文，也需要一套“查书”的方法")](https://loopx-project.github.io/loopx/blog/zh/context-delivery/)**.
-- Anti-duplication handoff framing draws from OpenAI Codex CLI's `Compaction / Handoff Prompt` contract.
-- `Episode` compartment decay stubs, high-water nudging, and on-demand step expansion draw from **[cortexkit/magic-context](https://github.com/cortexkit/magic-context)**.
+- Log tail scanning, `/fork` branch stitching, and multi-part UTF-8 splitting build on **[Antigravity CLI Post-Compact Rehydration & Cross-`/fork` Lineage](https://agy-rehydrate.pages.dev/)**.
+- Snapshot-first storage, book-style lookup (`--list` / `--select` / `--step`), keeping tiny files inline when indexing wouldn't save space, and reporting small-session counterexamples draw from **[LoopX Context Delivery ("Agent 读上下文，也需要一套“查书”的方法")](https://loopx-project.github.io/loopx/blog/zh/context-delivery/)**.
+- Handoff instructions that prevent redoing finished work draw from OpenAI Codex CLI's `Compaction / Handoff Prompt`.
+- Phase-grouped history outlines, high-water nudges, and step-range expansion draw from **[cortexkit/magic-context](https://github.com/cortexkit/magic-context)**.
 
-## Contributing
+## Contributing & License
 
-Delivery profile constants, `protojson` host constraints, test suites, and benchmark instructions live in [CONTRIBUTING.md](./CONTRIBUTING.md); release history lives in [CHANGELOG.md](./CHANGELOG.md).
-
-## License
-
-Released under the [MIT License](./LICENSE).
+Profile budget constants, host protocol invariants, test suites, and benchmark details live in [CONTRIBUTING.md](./CONTRIBUTING.md); release history lives in [CHANGELOG.md](./CHANGELOG.md). Released under the [MIT License](./LICENSE).
