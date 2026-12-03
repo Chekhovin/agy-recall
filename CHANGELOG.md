@@ -2,6 +2,14 @@
 
 All notable changes to **agy-recall** are documented in this file.
 
+## [4.1.4] - 2026-12-03
+
+### Fixed
+- Require `Showing lines X-Y of Z` headers to match the full first non-timestamp metadata line (with optional trailing parenthesized/bracketed notes), rejecting inline quoted headers and malformed or negative ranges instead of falling back to whole-file estimation.
+- Reject `read_file` responses that contain only `Created At:` / `Completed At:` timestamps and whitespace.
+- Unify `status in {"DONE", ""}` gating across both `build_rehydration` and `_find_or_synthesize_capture` so `CANCELLED` or non-complete tool outputs never record read coverage.
+- Scope headerless `READ_FAILURE_RE` checks to the first non-timestamp payload line and recognize `Encountered error`, `Access is denied`, `IsADirectoryError:`, `Is a directory:`, and `[Errno N]` error prefixes while preserving unheadered numbered or source-code lines (e.g. `raise FileNotFoundError(path)`).
+
 ## [4.1.3] - 2026-12-03
 
 ### Fixed

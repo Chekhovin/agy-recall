@@ -220,8 +220,21 @@ WAIT_JUDGMENT_RE = re.compile(
     r"|is|are|was|were|be|required|needed|must|should|means|before|after)\b",
     re.I,
 )
-READ_WINDOW_RE = re.compile(r"\bShowing lines (\d+)-(\d+) of (\d+)\b", re.I)
-READ_FAILURE_RE = re.compile(r"Permission denied|No such file|FileNotFoundError|cannot open|failed to read|is a directory", re.I)
+READ_WINDOW_PREFIX_RE = re.compile(r"^Showing lines\b", re.I)
+READ_WINDOW_RE = re.compile(
+    r"^Showing lines (\d+)-(\d+) of (\d+)(?:\s*(?:\([^)\r\n]*\)|\[[^\]\r\n]*\]))?$",
+    re.I,
+)
+READ_NUMBERED_LINE_RE = re.compile(r"^\d+:\s")
+READ_FAILURE_RE = re.compile(
+    r"^(?:\[Errno\s+-?\d+\]\s*|Encountered error\b|Error:|Error reading\b|OSError:|IOError:|PermissionError:|IsADirectoryError(?::|\s*$)|"
+    r"FileNotFoundError(?::|\s*$)|Traceback \(most recent call last\):|tool call denied\b|"
+    r"Permission denied\b|Access is denied\b|No such file\b|is a directory(?::|\s*$)|cannot open\b|"
+    r"failed to (?:read|open)\b|Read result unavailable\b|Cancelled\b|Canceled\b)"
+    r"|(?::\s*(?:Permission denied|Access is denied|No such file|is a directory|cannot open|failed to (?:read|open))\b)"
+    r"|\bis a directory\s*$",
+    re.I,
+)
 DIALOGUE_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+)$")
 CMD_PATH_TOKEN_RE = re.compile(r"""(?:["']([^"'\r\n]{3,220})["']|([A-Za-z0-9_./\\~:-]{3,180}))""")
 BACKTICK_RUN_RE = re.compile(r"`+")
@@ -1769,21 +1782,45 @@ def _clear_read_coverage(touch: FileTouch) -> None:
     touch.read_file_bytes = 0
 
 
-def _read_result_header_window(content: str) -> re.Match[str] | None:
-    for raw_line in (content or "").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith(("Created At:", "Completed At:")):
+def _read_payload_lines(content: str) -> list[str]:
+    lines = (content or "").splitlines()
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if not stripped or stripped.startswith(("Created At:", "Completed At:")):
+            idx += 1
             continue
-        return READ_WINDOW_RE.search(line)
-    return None
+        break
+    return lines[idx:]
 
 
-def _is_successful_read_result(content: str) -> bool:
-    if not (content or "").strip():
+def _parse_read_result_window(content: str) -> tuple[str, tuple[int, int, int] | None]:
+    payload = _read_payload_lines(content)
+    if not payload:
+        return "empty", None
+    first_line = payload[0].strip()
+    if READ_WINDOW_PREFIX_RE.match(first_line):
+        m = READ_WINDOW_RE.match(first_line)
+        if m:
+            first, last, reported_total = map(int, m.groups())
+            if 1 <= first <= last <= reported_total:
+                return "valid", (first, last, reported_total)
+        return "invalid", None
+    return "none", None
+
+
+def _is_successful_read_result(status: str, content: str) -> bool:
+    if status not in {"DONE", ""}:
         return False
-    if _read_result_header_window(content) is not None:
+    kind, _ = _parse_read_result_window(content)
+    if kind == "valid":
         return True
-    return not READ_FAILURE_RE.search(content)
+    if kind in {"empty", "invalid"}:
+        return False
+    first_line = _read_payload_lines(content)[0].strip()
+    if READ_NUMBERED_LINE_RE.match(first_line):
+        return True
+    return not READ_FAILURE_RE.search(first_line)
 
 
 def _record_read(touch: FileTouch, start: int | None, end: int | None, content: str) -> None:
@@ -1793,11 +1830,11 @@ def _record_read(touch: FileTouch, start: int | None, end: int | None, content: 
     except (OSError, UnicodeDecodeError):
         raw, total = b"", 0
 
-    window = _read_result_header_window(content)
-    if window:
-        first, last, reported_total = map(int, window.groups())
-        if not 1 <= first <= last <= reported_total:
-            return
+    kind, window = _parse_read_result_window(content)
+    if kind == "valid" and window is not None:
+        first, last, reported_total = window
+    elif kind in {"empty", "invalid"}:
+        return
     else:
         first = start or 1
         last = min(total, end or (first + 160 if start else 800))
@@ -2465,7 +2502,7 @@ def build_rehydration(
                     if tool_idx is not None:
                         read = pending_reads.pop(tool_idx, None)
                         sent = pending_send_messages.pop(tool_idx, None)
-                        if status_str in {"DONE", ""} and read and _is_successful_read_result(gcontent):
+                        if read and _is_successful_read_result(status_str, gcontent):
                             ft, start, end, call_step = read
                             if ft.last_modified_step <= call_step:
                                 _record_read(ft, start, end, gcontent)
@@ -3297,7 +3334,7 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
                     status = str(obj.get("status") or "")
                     tool_idx = _generic_tool_index(obj, result_slots) if status != "RUNNING" or BG_TASK_ID_RE.search(content) else None
                     read = pending_reads.pop(tool_idx, None)
-                    if read and status not in {"ERROR", "RUNNING"} and _is_successful_read_result(content):
+                    if read and _is_successful_read_result(status, content):
                         _record_read(*read, content)
                     if status == "ERROR":
                         cleaned, ec = _clean_tool_output(content, 4000)

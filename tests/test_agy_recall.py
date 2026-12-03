@@ -842,7 +842,23 @@ def test_file_coverage_requires_matching_successful_read_results() -> None:
     with tempfile.TemporaryDirectory(dir=str(REPO_ROOT)) as td:
         root = Path(td)
         _, full, _ = transcript_pair(root)
-        names = ("denied.py", "partial.py", "failed.py", "identified.py", "unmatched.py", "mentions_error.py", "error_with_quoted_window.py")
+        names = (
+            "denied.py",
+            "partial.py",
+            "failed.py",
+            "identified.py",
+            "unmatched.py",
+            "mentions_error.py",
+            "error_with_quoted_window.py",
+            "quoted_same_line.py",
+            "timestamps_only.py",
+            "cancelled.py",
+            "access_denied_quoted.py",
+            "unheadered_code.py",
+            "negative_window.py",
+            "dir_error_py.py",
+            "dir_error_plain.py",
+        )
         for name in names:
             (root / name).write_text("\n".join(f"value_{n} = {n}" for n in range(1, 41)), encoding="utf-8")
 
@@ -866,6 +882,14 @@ def test_file_coverage_requires_matching_successful_read_results() -> None:
                 read("identified.py", id="ready"),
                 read("mentions_error.py", id="body_err"),
                 read("error_with_quoted_window.py", id="quoted_win"),
+                read("quoted_same_line.py", id="same_line"),
+                read("timestamps_only.py", id="ts_only"),
+                read("cancelled.py", id="cancelled"),
+                read("access_denied_quoted.py", id="access_denied"),
+                read("unheadered_code.py", id="raw_code"),
+                read("negative_window.py", id="neg_win"),
+                read("dir_error_py.py", id="dir_err_py"),
+                read("dir_error_plain.py", id="dir_err_plain"),
             ]),
             step(7, "GENERIC", "Showing lines 17-19 of 40", status="DONE", tool_call_id="ready"),
             step(8, "GENERIC", "Showing lines 1-40 of 40", status="DONE", tool_call_id="unrelated"),
@@ -889,12 +913,38 @@ def test_file_coverage_requires_matching_successful_read_results() -> None:
                 status="DONE",
                 tool_call_id="quoted_win",
             ),
+            step(
+                11,
+                "GENERIC",
+                'Permission denied: "Showing lines 8-12 of 40"',
+                status="DONE",
+                tool_call_id="same_line",
+            ),
+            step(
+                12,
+                "GENERIC",
+                "Created At: 2026-12-03T19:00:00+08:00\nCompleted At: 2026-12-03T19:00:01+08:00\n   \n",
+                status="DONE",
+                tool_call_id="ts_only",
+            ),
+            step(13, "GENERIC", "Cancelled", status="CANCELLED", tool_call_id="cancelled"),
+            step(
+                14,
+                "GENERIC",
+                "Encountered error: Access is denied\nShowing lines 1-40 of 40",
+                status="DONE",
+                tool_call_id="access_denied",
+            ),
+            step(15, "GENERIC", "raise FileNotFoundError(path)\n", status="DONE", tool_call_id="raw_code"),
+            step(16, "GENERIC", "Showing lines -1-8 of 40", status="DONE", tool_call_id="neg_win"),
+            step(17, "GENERIC", "IsADirectoryError: [Errno 21] Is a directory: 'D:/data'", status="DONE", tool_call_id="dir_err_py"),
+            step(18, "GENERIC", "Is a directory: 'D:/data'", status="DONE", tool_call_id="dir_err_plain"),
         ]
         write_jsonl(full, rows)
         synth, _, _ = ar._find_or_synthesize_capture(full)
-        write_jsonl(full, [*rows, step(11, "CHECKPOINT", "Read outcomes")])
+        write_jsonl(full, [*rows, step(20, "CHECKPOINT", "Read outcomes")])
         opening, _ = ar.build_rehydration(full)
-        capture = json.loads(full.with_name("recall_capture_cp11.json").read_text(encoding="utf-8"))
+        capture = json.loads(full.with_name("recall_capture_cp20.json").read_text(encoding="utf-8"))
         expected = {
             "denied.py": [],
             "partial.py": [[8, 12]],
@@ -903,13 +953,83 @@ def test_file_coverage_requires_matching_successful_read_results() -> None:
             "unmatched.py": [],
             "mentions_error.py": [[1, 40]],
             "error_with_quoted_window.py": [],
+            "quoted_same_line.py": [],
+            "timestamps_only.py": [],
+            "cancelled.py": [],
+            "access_denied_quoted.py": [],
+            "unheadered_code.py": [[1, 40]],
+            "negative_window.py": [],
+            "dir_error_py.py": [],
+            "dir_error_plain.py": [],
         }
         for doc, coverage_field in ((synth, "ranges"), (capture, "read_ranges")):
             actual = {Path(record["path"]).name: record[coverage_field] for record in doc["files"]}
             assert actual == expected
-        for name in ("denied.py", "failed.py", "unmatched.py", "error_with_quoted_window.py"):
+        for name in (
+            "denied.py",
+            "failed.py",
+            "unmatched.py",
+            "error_with_quoted_window.py",
+            "quoted_same_line.py",
+            "timestamps_only.py",
+            "cancelled.py",
+            "access_denied_quoted.py",
+            "negative_window.py",
+            "dir_error_py.py",
+            "dir_error_plain.py",
+        ):
             assert any(name in line and "read: [none]" in line and "unread: [1-40]" in line for line in opening.splitlines())
-        assert any("mentions_error.py" in line and "read: [1-40]" in line and "unread: [none]" in line for line in opening.splitlines())
+        for name in ("mentions_error.py", "unheadered_code.py"):
+            assert any(name in line and "read: [1-40]" in line and "unread: [none]" in line for line in opening.splitlines())
+
+
+def test_read_coverage_rejects_errno_directory_and_permission_headers() -> None:
+    with tempfile.TemporaryDirectory(dir=str(REPO_ROOT)) as td:
+        root = Path(td)
+        _, full, _ = transcript_pair(root)
+        names = ("errno_dir.py", "errno_perm.py", "errno_enoent.py", "errno_in_body.py")
+        for name in names:
+            (root / name).write_text("\n".join(f"value_{n} = {n}" for n in range(1, 41)), encoding="utf-8")
+
+        def read(name: str, **fields: object) -> dict:
+            return {"name": "read_file", "args": {"Path": str(root / name)}, **fields}
+
+        rows = [
+            step(0, "USER_INPUT", "Verify [Errno N] read failures do not produce coverage"),
+            step(1, "PLANNER_RESPONSE", tool_calls=[
+                read("errno_dir.py", id="errno_dir"),
+                read("errno_perm.py", id="errno_perm"),
+                read("errno_enoent.py", id="errno_enoent"),
+                read("errno_in_body.py", id="errno_body"),
+            ]),
+            step(2, "GENERIC", "[Errno 21] Is a directory: 'D:/data'", status="DONE", tool_call_id="errno_dir"),
+            step(3, "GENERIC", "[Errno 13] Permission denied: 'D:/secret'", status="DONE", tool_call_id="errno_perm"),
+            step(4, "GENERIC", "[Errno 2] No such file or directory: 'D:/missing'", status="DONE", tool_call_id="errno_enoent"),
+            step(
+                5,
+                "GENERIC",
+                "Showing lines 1-40 of 40\n1: [Errno 21] Is a directory: 'D:/data'\n",
+                status="DONE",
+                tool_call_id="errno_body",
+            ),
+        ]
+        write_jsonl(full, rows)
+        synth, _, _ = ar._find_or_synthesize_capture(full)
+        write_jsonl(full, [*rows, step(8, "CHECKPOINT", "Errno read outcomes")])
+        opening, _ = ar.build_rehydration(full)
+        capture = json.loads(full.with_name("recall_capture_cp8.json").read_text(encoding="utf-8"))
+        expected = {
+            "errno_dir.py": [],
+            "errno_perm.py": [],
+            "errno_enoent.py": [],
+            "errno_in_body.py": [[1, 40]],
+        }
+        for doc, coverage_field in ((synth, "ranges"), (capture, "read_ranges")):
+            actual = {Path(record["path"]).name: record[coverage_field] for record in doc["files"]}
+            assert actual == expected
+        for name in ("errno_dir.py", "errno_perm.py", "errno_enoent.py"):
+            assert any(name in line and "read: [none]" in line and "unread: [1-40]" in line for line in opening.splitlines())
+        assert any("errno_in_body.py" in line and "read: [1-40]" in line and "unread: [none]" in line for line in opening.splitlines())
 
 
 def test_read_coverage_preserves_disjoint_windows_and_invalidates_edited_lines() -> None:
@@ -1452,6 +1572,7 @@ if __name__ == "__main__":
     test_background_tasks_survive_capture_and_close_by_exact_id()
     test_file_coverage_and_edit_recency_survive_compaction()
     test_file_coverage_requires_matching_successful_read_results()
+    test_read_coverage_rejects_errno_directory_and_permission_headers()
     test_read_coverage_preserves_disjoint_windows_and_invalidates_edited_lines()
     test_restart_closes_active_subagents_without_overwriting_replies()
     test_profile_modes_shrink_progressively()
@@ -1459,4 +1580,4 @@ if __name__ == "__main__":
     test_v41_bg_task_closure_stale_skill_wait_filler_and_headings()
     test_v411_active_skill_exemption_and_three_mod_files()
     test_v412_review_hardening_regressions()
-    print("OK: all agy-recall v4.1.3 functional & regression tests passed (24 checks).")
+    print("OK: all agy-recall v4.1.4 functional & regression tests passed (25 checks).")
