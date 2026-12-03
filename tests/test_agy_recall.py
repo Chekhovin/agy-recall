@@ -842,7 +842,7 @@ def test_file_coverage_requires_matching_successful_read_results() -> None:
     with tempfile.TemporaryDirectory(dir=str(REPO_ROOT)) as td:
         root = Path(td)
         _, full, _ = transcript_pair(root)
-        names = ("denied.py", "partial.py", "failed.py", "identified.py", "unmatched.py")
+        names = ("denied.py", "partial.py", "failed.py", "identified.py", "unmatched.py", "mentions_error.py", "error_with_quoted_window.py")
         for name in names:
             (root / name).write_text("\n".join(f"value_{n} = {n}" for n in range(1, 41)), encoding="utf-8")
 
@@ -861,21 +861,55 @@ def test_file_coverage_requires_matching_successful_read_results() -> None:
             step(3, "GENERIC", "Permission denied", status="DONE"),
             step(4, "GENERIC", "Showing lines 8-12 of 40", status="DONE"),
             step(5, "GENERIC", "Read result unavailable", status="ERROR"),
-            step(6, "PLANNER_RESPONSE", tool_calls=[read("unmatched.py", id="missing"), read("identified.py", id="ready")]),
+            step(6, "PLANNER_RESPONSE", tool_calls=[
+                read("unmatched.py", id="missing"),
+                read("identified.py", id="ready"),
+                read("mentions_error.py", id="body_err"),
+                read("error_with_quoted_window.py", id="quoted_win"),
+            ]),
             step(7, "GENERIC", "Showing lines 17-19 of 40", status="DONE", tool_call_id="ready"),
             step(8, "GENERIC", "Showing lines 1-40 of 40", status="DONE", tool_call_id="unrelated"),
+            step(
+                9,
+                "GENERIC",
+                (
+                    "Created At: 2026-12-03T19:00:00+08:00\n"
+                    "Completed At: 2026-12-03T19:00:01+08:00\n"
+                    "Showing lines 1-40 of 40\n"
+                    "1: Permission denied\n"
+                    "2: FileNotFoundError\n"
+                ),
+                status="DONE",
+                tool_call_id="body_err",
+            ),
+            step(
+                10,
+                "GENERIC",
+                "Encountered error: FileNotFoundError\nShowing lines 1-40 of 40",
+                status="DONE",
+                tool_call_id="quoted_win",
+            ),
         ]
         write_jsonl(full, rows)
         synth, _, _ = ar._find_or_synthesize_capture(full)
-        write_jsonl(full, [*rows, step(10, "CHECKPOINT", "Read outcomes")])
+        write_jsonl(full, [*rows, step(11, "CHECKPOINT", "Read outcomes")])
         opening, _ = ar.build_rehydration(full)
-        capture = json.loads(full.with_name("recall_capture_cp10.json").read_text(encoding="utf-8"))
-        expected = {"denied.py": [], "partial.py": [[8, 12]], "failed.py": [], "identified.py": [[17, 19]], "unmatched.py": []}
+        capture = json.loads(full.with_name("recall_capture_cp11.json").read_text(encoding="utf-8"))
+        expected = {
+            "denied.py": [],
+            "partial.py": [[8, 12]],
+            "failed.py": [],
+            "identified.py": [[17, 19]],
+            "unmatched.py": [],
+            "mentions_error.py": [[1, 40]],
+            "error_with_quoted_window.py": [],
+        }
         for doc, coverage_field in ((synth, "ranges"), (capture, "read_ranges")):
             actual = {Path(record["path"]).name: record[coverage_field] for record in doc["files"]}
             assert actual == expected
-        for name in ("denied.py", "failed.py", "unmatched.py"):
+        for name in ("denied.py", "failed.py", "unmatched.py", "error_with_quoted_window.py"):
             assert any(name in line and "read: [none]" in line and "unread: [1-40]" in line for line in opening.splitlines())
+        assert any("mentions_error.py" in line and "read: [1-40]" in line and "unread: [none]" in line for line in opening.splitlines())
 
 
 def test_read_coverage_preserves_disjoint_windows_and_invalidates_edited_lines() -> None:
@@ -1425,4 +1459,4 @@ if __name__ == "__main__":
     test_v41_bg_task_closure_stale_skill_wait_filler_and_headings()
     test_v411_active_skill_exemption_and_three_mod_files()
     test_v412_review_hardening_regressions()
-    print("OK: all agy-recall v4.1.2 functional & regression tests passed (24 checks).")
+    print("OK: all agy-recall v4.1.3 functional & regression tests passed (24 checks).")

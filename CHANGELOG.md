@@ -2,6 +2,11 @@
 
 All notable changes to **agy-recall** are documented in this file.
 
+## [4.1.3] - 2026-12-03
+
+### Fixed
+- Match `read_file` window headers (`Showing lines X-Y of Z`) only on the first non-timestamp metadata line before checking `READ_FAILURE_RE`, preventing successful file reads whose body mentions phrases like `Permission denied` or `FileNotFoundError` from being discarded as failed reads (while still rejecting error results that quote a `Showing lines` line after an error header).
+
 ## [4.1.2] - 2026-12-03
 
 ### Fixed

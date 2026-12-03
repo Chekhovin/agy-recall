@@ -19,7 +19,7 @@
 
 Out of the box, Antigravity's compaction keeps only the ~10 latest prompts and a rough summary—dropping edited line numbers, command exit codes, confirmed answers, subagent findings, session `task.md` checklists, and context from before a `/fork`. Dumping every old file back in full is no better: stale docs quickly eat up the fresh window.
 
-| What Matters | Native `/compact` / Auto-Compaction | With `agy-recall` (`v4.1.2`) |
+| What Matters | Native `/compact` / Auto-Compaction | With `agy-recall` (`v4.1.3`) |
 | :--- | :--- | :--- |
 | **What survives `/compact`** | High-level summary only; edited line ranges, decisions, and background task results vanish | The local snapshot stores structured state, the original transcript retains step-level history, and live disk files supply workspace and skill bodies |
 | **Long docs & older edits** | Previously read line ranges are forgotten, triggering repeat full-file reads | Recent edits keep exact line numbers and the latest active skill stays inline; read-only docs, skills unused for `> 80` steps, and edits older than `80` steps fold into a **compact index & read/unread line map** |
@@ -125,7 +125,7 @@ Measured end-to-end on a real multi-agent coding session (861 steps total, `2.33
 | **Looking up old details later** | Nearly 200 steps after compaction, one `--search` call pinpointed pre-compaction env definitions from `step=581/584` | **Instant recall across compaction boundaries** |
 | **Stability & prompt cache** | Fired once with 0 duplicate triggers or errors across 77 later turns; **`96.22%`** cache hit rate over 77 post-recovery turns (**`96.01%`** across all 78 turns, peaking at **`99.19%`** across 46 straight turns) | **Fires once cleanly without thrashing cache** |
 
-### Reproducible Local Benchmark (v4.1.2)
+### Reproducible Local Benchmark (v4.1.3)
 
 `benchmarks/replay_bench.py` runs four synthetic scenarios in isolated temporary directories. The table reports median build times from five runs on Python 3.14.6 / Windows.
 
