@@ -2,6 +2,27 @@
 
 All notable changes to **agy-recall** are documented in this file.
 
+## [4.1.2] - 2026-12-03
+
+### Fixed
+- Wait for the matching checkpoint in the full transcript before sending the recovery card. Recheck cached offsets when the compact transcript is rewritten.
+- Verify the entire checked compact-log prefix in a single pass before scanning appended rows. Remember fresh checkpoints while waiting for the full log and validate strictly bracketed recall markers against their referenced steps.
+- Recover from malformed hook state and distinguish checkpoint recall markers from high-water nudges and quoted messages.
+- Honor explicit `/fork` parents, validate cached ancestor paths, step boundaries, and timestamps, exclude disjoint workspaces, and preserve Windows UNC workspace URIs.
+- Preserve background task state across compactions and match completion notices by exact task ID. Checkpoint captures keep up to 8 recent closed tool arcs with up to 8,000 B of output each, plus all open identifiable background tasks.
+- Require a host restart notice to close active tasks and subagents. Update message and file-read state after successful tool results.
+- Preserve all confirmed read ranges across compactions and keep appended or edited lines eligible for rereading. Use the most recent edit to determine modified-file recency.
+- Report only complete numbered lines in mounted ranges. Preserve substantive replies when filtering wait clauses, balance clipped Markdown fences, and derive the episode cutoff from dialogue that survived filtering and budgeting.
+- Find older retained captures by SHA-256 and preserve oversized lines when splitting the handoff into parts.
+- Run the command and timeout registered in `hooks.json` during `install.py --check` and report configuration or execution failures.
+
+### Changed
+- Write capture schema v2. The next compaction automatically replays the transcript when the previous capture is v1 or an unversioned legacy inline `sealed_cache`, recovering task state and file coverage. Historical v1 captures remain readable with `--list` and `--select`.
+- In `progressive`, reserve an inline slot for one active skill touched within 15 steps. Its excerpt is capped at 3,500 B within the shared 7,500 B budget. Additional tiny recent skills may stay inline when indexing saves less than 1,000 B.
+- Distinguish the structured snapshot, original transcript, and live workspace files in the handoff and both READMEs.
+- Include capture writes for every profile in the synthetic replay. The summary reports the default `progressive` profile's payload change versus `full` and its median build time. Paged recall is verified against the fixture bytes and SHA-256 digest.
+- Check the synthetic benchmark results cell by cell across the two READMEs.
+
 ## [4.1.1] - 2026-12-01
 
 ### Changed

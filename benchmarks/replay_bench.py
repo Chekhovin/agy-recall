@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Reproducible isolated synthetic benchmark for agy-recall v4 (full vs balanced vs progressive).
 
-Measures mechanical delivery bytes, chunk count, build latency, and lossless recall CLI cost
-across 6 realistic synthetic scenarios without touching ~/.gemini/ or calling any LLM.
+Measures injected payload bytes, chunk count, build latency including capture writes,
+and lossless cursor recall across 4 realistic synthetic scenarios without touching ~/.gemini/.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+from statistics import median
 import sys
 import tempfile
 import time
@@ -76,8 +77,13 @@ def _build_scenarios(base: Path) -> list[dict[str, Any]]:
             {"name": "read_file", "args": {"Path": str(code_files[4]), "StartLine": 1, "EndLine": 120}},
         ]},
         {"step_index": 2, "created_at": "2026-11-21T01:00:06Z", "type": "GENERIC", "status": "DONE", "content": "Read complete"},
+        *[
+            {"step_index": idx, "created_at": "2026-11-21T01:00:06Z", "type": "GENERIC", "status": "DONE", "content": content}
+            for idx, content in enumerate(("Showing lines 1-800 of 4600", "Showing lines 801-1600 of 4600",
+                                           "Showing lines 1-120 of 159", "Showing lines 1-120 of 159"), start=3)
+        ],
     ]
-    step = 3
+    step = len(rows1)
     for u in range(1, 14):
         rows1.append({"step_index": step, "created_at": f"2026-11-21T01:{u:02d}:00Z", "type": "USER_INPUT", "content": f"<USER_REQUEST>Turn {u}: update service_{u % 3}.py and verify edge cases for batch {u}.</USER_REQUEST>"})
         step += 1
@@ -131,17 +137,67 @@ def _build_scenarios(base: Path) -> list[dict[str, Any]]:
     logs4 = brain / cid4 / ".system_generated" / "logs"
     logs4.mkdir(parents=True)
     giant_log = "\n".join(f"ERR_LINE_{i:04d}: value mismatch at module_{i % 9} (expected={i}, actual={i + 1})" for i in range(420))
+    error_step = {
+        "step_index": 2, "created_at": "2026-11-21T04:00:08Z", "type": "GENERIC", "status": "ERROR",
+        "content": f"Command exited with code 1.\n\nCommand output:\n{giant_log}",
+    }
     rows4 = [
         {"step_index": 0, "created_at": "2026-11-21T04:00:00Z", "type": "USER_INPUT", "content": "<USER_REQUEST>Debug test suite failure</USER_REQUEST>"},
         {"step_index": 1, "created_at": "2026-11-21T04:00:05Z", "type": "PLANNER_RESPONSE", "content": "", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest"}}]},
-        {"step_index": 2, "created_at": "2026-11-21T04:00:08Z", "type": "GENERIC", "status": "ERROR", "content": f"Command exited with code 1.\n\nCommand output:\n{giant_log}"},
+        error_step,
         {"step_index": 3, "created_at": "2026-11-21T04:00:12Z", "type": "CHECKPOINT", "content": "# Resuming\n<summary>Failure</summary>"},
     ]
     p4 = logs4 / "transcript_full.jsonl"
     _write_jsonl(p4, rows4)
-    scenarios.append({"name": "4. Giant 28 KB Stacktrace + Cursor Recall", "path": p4, "cp": 3, "cursor_step": 2})
+    # Derive the public --step text from fixture data, independently of the reader.
+    expected_step = (
+        f"### [Step {error_step['step_index']} | {error_step['type']} | {error_step['status']}]\n\n"
+        f"{error_step['content']}"
+    ).encode("utf-8")
+    scenarios.append({
+        "name": "4. Giant 28 KB Stacktrace + Cursor Recall", "path": p4, "cp": 3,
+        "cursor_step": error_step["step_index"], "expected_step": expected_step,
+    })
 
     return scenarios
+
+
+def _verify_cursor_recall(path: Path, step: int, expected: bytes) -> dict[str, Any]:
+    expected_sha = hashlib.sha256(expected).hexdigest()
+    offset = 0
+    pages = 0
+    rebuilt = bytearray()
+    while True:
+        out = ar.cli_read_step_paged(
+            path, step, offset=offset, page_bytes=10_000, max_output_bytes=14_000,
+            fmt="json", use_transcript_flag=True,
+        )
+        page = json.loads(out)
+        if (
+            page.get("ok") is not True or page.get("mode") != "step" or page.get("step") != step
+            or page.get("offset") != offset or page.get("total_bytes") != len(expected)
+            or page.get("sha256") != expected_sha
+        ):
+            raise RuntimeError(f"Scenario 4: step page metadata mismatch at byte {offset}")
+
+        chunk = page["content"].encode("utf-8")
+        end = offset + len(chunk)
+        eof = end == len(expected)
+        next_offset = page["next_offset"]
+        if (
+            not chunk or end > len(expected) or page["eof"] is not eof
+            or next_offset != (None if eof else end)
+        ):
+            raise RuntimeError(f"Scenario 4: discontinuous cursor at byte {offset}")
+        rebuilt.extend(chunk)
+        pages += 1
+        if eof:
+            break
+        offset = next_offset
+
+    if pages < 2 or rebuilt != expected or hashlib.sha256(rebuilt).hexdigest() != expected_sha:
+        raise RuntimeError("Scenario 4: paged reconstruction did not match the fixture")
+    return {"pages": pages, "rebuilt_bytes": len(rebuilt), "lossless_verified": True}
 
 
 def run_benchmark(iterations: int = 3, smoke: bool = False) -> dict[str, Any]:
@@ -155,10 +211,15 @@ def run_benchmark(iterations: int = 3, smoke: bool = False) -> dict[str, Any]:
                 times_ms: list[float] = []
                 last_stats: dict[str, Any] = {}
                 for _ in range(iters):
+                    for capture_path in sc["path"].parent.glob("recall_capture_cp*.json"):
+                        capture_path.unlink()
                     t0 = time.perf_counter()
-                    res = ar.build_rehydration(sc["path"], up_to_checkpoint_step=sc["cp"], profile=prof, write_capture=(prof == "balanced"))
+                    res = ar.build_rehydration(
+                        sc["path"], up_to_checkpoint_step=sc["cp"], profile=prof, write_capture=True,
+                    )
                     times_ms.append((time.perf_counter() - t0) * 1000.0)
-                    assert res is not None
+                    if res is None or not res[1]["capture_path"]:
+                        raise RuntimeError(f"No rehydration capture for {sc['name']} ({prof})")
                     last_stats = res[1]
                 row["profiles"][prof] = {
                     "utf8_bytes": last_stats["utf8_bytes"],
@@ -166,33 +227,10 @@ def run_benchmark(iterations: int = 3, smoke: bool = False) -> dict[str, Any]:
                     "files_inline": last_stats["files"],
                     "files_indexed": last_stats["indexed_files"],
                     "skills_indexed": last_stats["indexed_skills"],
-                    "median_ms": round(sorted(times_ms)[len(times_ms) // 2], 2),
+                    "median_ms": round(median(times_ms), 2),
                 }
             if "cursor_step" in sc:
-                # Verify 100% lossless byte-cursor reconstruction across pages.
-                pages = 0
-                offset = 0
-                chunks: list[str] = []
-                sha_seen = ""
-                while True:
-                    out = ar.cli_read_step_paged(
-                        sc["path"], sc["cursor_step"], offset=offset,
-                        page_bytes=10_000, max_output_bytes=14_000, fmt="json", use_transcript_flag=True,
-                    )
-                    obj = json.loads(out)
-                    pages += 1
-                    chunks.append(obj["content"])
-                    sha_seen = obj["sha256"]
-                    if obj["eof"]:
-                        break
-                    offset = obj["next_offset"]
-                rebuilt = "".join(chunks).encode("utf-8")
-                assert hashlib.sha256(rebuilt).hexdigest() == sha_seen
-                row["cursor_recall"] = {
-                    "pages": pages,
-                    "rebuilt_bytes": len(rebuilt),
-                    "lossless_verified": True,
-                }
+                row["cursor_recall"] = _verify_cursor_recall(sc["path"], sc["cursor_step"], sc["expected_step"])
             results.append(row)
 
     return {
@@ -216,17 +254,17 @@ def main() -> int:
         return 0
 
     print(f"# agy-recall v4 Synthetic Replay Benchmark (Python {report['python']} on {report['platform']}, n={report['iterations']})\n")
-    print("| Scenario | `full` (v3-style) | `balanced` (default) | `progressive` | `balanced` vs `full` | Build (ms) |")
+    print("| Scenario | `full` | `balanced` | `progressive` (default) | `progressive` vs `full` | `progressive` Build (ms) |")
     print("| :--- | ---: | ---: | ---: | ---: | ---: |")
     for sc in report["scenarios"]:
         pf = sc["profiles"]["full"]
         pb = sc["profiles"]["balanced"]
         pp = sc["profiles"]["progressive"]
-        delta_pct = ((pb["utf8_bytes"] - pf["utf8_bytes"]) / pf["utf8_bytes"] * 100.0) if pf["utf8_bytes"] else 0.0
+        delta_pct = ((pp["utf8_bytes"] - pf["utf8_bytes"]) / pf["utf8_bytes"] * 100.0) if pf["utf8_bytes"] else 0.0
         print(
             f"| {sc['scenario']} | {pf['utf8_bytes']:,} B ({pf['steps']}p) | "
             f"{pb['utf8_bytes']:,} B ({pb['steps']}p) | {pp['utf8_bytes']:,} B ({pp['steps']}p) | "
-            f"{delta_pct:+.1f}% | {pb['median_ms']:.1f} ms |"
+            f"{delta_pct:+.1f}% | {pp['median_ms']:.1f} ms |"
         )
         if "cursor_recall" in sc:
             cr = sc["cursor_recall"]
@@ -234,7 +272,7 @@ def main() -> int:
                 f"\n> Lossless cursor verification on scenario 4: reconstructed **{cr['rebuilt_bytes']:,} B** "
                 f"across **{cr['pages']} pages** with exact SHA-256 match (`lossless_verified={cr['lossless_verified']}`)."
             )
-    print("\n> Note: Payload byte reduction measures injected hook bytes only; total session tokens and task outcomes depend on follow-up `--select`/`read_file` round-trips. On tiny sessions (Scenario 2), progressive indexing yields no size advantage and the shrink guard keeps small content inline.")
+    print("\n> Build time includes capture writes for every profile. Payload byte counts cover injected hook bytes. Total session tokens and task outcomes depend on follow-up `--select`/`read_file` round-trips. On tiny sessions (Scenario 2), progressive indexing yields no size advantage and the shrink guard keeps small content inline.")
     return 0
 
 

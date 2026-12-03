@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,7 @@ import sys
 HOOK_KEY = "agy-recall"
 LEGACY_KEYS = ("post-compact-rehydrate",)
 SCRIPT_NAME = "agy_recall.py"
+HOOK_TIMEOUT = 10
 
 
 def resolve_python_cmd() -> str:
@@ -49,7 +51,7 @@ def install(config_dir: Path) -> int:
             {
                 "type": "command",
                 "command": resolve_python_cmd(),
-                "timeout": 10,
+                "timeout": HOOK_TIMEOUT,
             }
         ],
     }
@@ -75,19 +77,68 @@ def uninstall(config_dir: Path) -> int:
 
 
 def check(config_dir: Path) -> int:
+    hooks_json = config_dir / "hooks.json"
+    try:
+        cfg = json.loads(hooks_json.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        print(f"MISSING: {hooks_json}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as exc:
+        print(f"SELF-CHECK FAILED: cannot read {hooks_json}: {exc}", file=sys.stderr)
+        return 1
+
+    hook = cfg.get(HOOK_KEY) if isinstance(cfg, dict) else None
+    if not isinstance(hook, dict) or hook.get("enabled") is not True:
+        print(f"SELF-CHECK FAILED: '{HOOK_KEY}' is missing or not enabled in {hooks_json}", file=sys.stderr)
+        return 1
+
     dst_script = config_dir / "hooks" / SCRIPT_NAME
     if not dst_script.is_file():
         print(f"MISSING: {dst_script}", file=sys.stderr)
         return 1
-    proc = subprocess.run(
-        [sys.executable, "-X", "utf8", str(dst_script)],
-        cwd=str(config_dir),
-        input="{}",
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        timeout=10,
-    )
+
+    script_path = dst_script.resolve()
+    handlers = hook.get("PreInvocation")
+    args: list[str] = []
+    timeout = HOOK_TIMEOUT
+    for handler in handlers if isinstance(handlers, list) else ():
+        if not isinstance(handler, dict) or handler.get("type") != "command":
+            continue
+        command = handler.get("command")
+        if not isinstance(command, str):
+            continue
+        try:
+            tokens = shlex.split(command, posix=os.name != "nt")
+            if os.name == "nt":
+                tokens = [token[1:-1] if token[:1] in ('"', "'") and token[-1:] == token[:1] else token for token in tokens]
+            if any(Path(token).name == SCRIPT_NAME and (config_dir / token).resolve() == script_path for token in tokens):
+                args = tokens
+                registered_timeout = handler.get("timeout")
+                if type(registered_timeout) in (int, float) and 0 < registered_timeout < float("inf"):
+                    timeout = registered_timeout
+                break
+        except (OSError, ValueError, RuntimeError):
+            continue
+    if not args:
+        print(f"SELF-CHECK FAILED: no PreInvocation command for {SCRIPT_NAME} in '{HOOK_KEY}'", file=sys.stderr)
+        return 1
+
+    try:
+        proc = subprocess.run(
+            args,
+            cwd=str(config_dir),
+            input="{}",
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"SELF-CHECK FAILED: registered command timed out after {timeout}s", file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as exc:
+        print(f"SELF-CHECK FAILED: registered command could not run: {exc}", file=sys.stderr)
+        return 1
     if proc.returncode != 0 or proc.stdout.strip() != "{}":
         print(f"SELF-CHECK FAILED: rc={proc.returncode} out={proc.stdout!r} err={proc.stderr!r}", file=sys.stderr)
         return 1

@@ -10,6 +10,7 @@ byte-cursor --step pagination, and filtered --search).
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -23,9 +24,16 @@ import sys
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-CAPTURE_SCHEMA_VERSION = "agy_recall_capture_v1"
-MARKER_SCAN_PREFIXES = ("[AGY-RECALL", "[POST-COMPACT REHYDRATION")
+LEGACY_CAPTURE_SCHEMA_VERSION = "agy_recall_capture_v1"
+CAPTURE_SCHEMA_VERSION = "agy_recall_capture_v2"
+MARKER_SCAN_PREFIXES = ("[AGY-RECALL v", "[POST-COMPACT REHYDRATION")
 MARKER_PREFIX = "[AGY-RECALL v4"
+RECALL_HEADER_V4_RE = re.compile(
+    r"\A\[AGY-RECALL v\d+(?:\.\d+)*\s*\|\s*checkpoint=([0-9]{1,20})(?=\s*(?:\||\]))[^\]]*\]\s*\Z"
+)
+RECALL_HEADER_LEGACY_RE = re.compile(
+    r"\A\[POST-COMPACT REHYDRATION(?:\s+v\d+(?:\.\d+)*)?(?:\s*\|[^\]]*)?\]\s*\Z"
+)
 NUDGE_SCAN_PREFIXES = ("[AGY-RECALL HIGH-WATER NUDGE", "[PRE-COMPACT HIGH-WATER NUDGE")
 NUDGE_PREFIX = "[AGY-RECALL HIGH-WATER NUDGE"
 
@@ -186,27 +194,38 @@ TOOL_TS_HEADER_RE = re.compile(
     r"\A(?:Created At:\s*[^\n]+\n)?(?:Completed At:\s*[^\n]+\n)?(?:Command exited with code (\d+)\.\n+)?(?:Command output:\n)?",
     re.S,
 )
-SUBAGENT_MSG_RE = re.compile(
-    r"\[Message\]\s+timestamp=[^\s]+\s+sender=([0-9a-fA-F-]{8,64})(?:\s+priority=[^\s]+)?\s+content=(.*)",
+OUTER_SYSTEM_MSG_RE = re.compile(
+    r"\A\[Message\][ \t]+timestamp=\S+[ \t]+sender=(\S+)(?:[ \t]+priority=\S+)?[ \t]+content=(.*)",
     re.S,
 )
+SUBAGENT_ID_RE = re.compile(r"[0-9a-fA-F-]{8,64}")
 SUBAGENT_CREATED_RE = re.compile(r'"conversationId"\s*:\s*"([0-9a-fA-F-]{8,64})"')
-BG_TASK_DONE_RE = re.compile(
-    r'\[Message\]\s+timestamp=[^\s]+\s+sender=([^\s]+/task-\d+)(?:\s+priority=[^\s]+)?\s+content=Task id "([^"]+)" finished with result:\s*(.*)',
-    re.S,
-)
+BG_TASK_ID_RE = re.compile(r"""background task with task id:\s*([^\s"'<>]+)""")
+BG_TASK_DONE_RE = re.compile(r'\ATask id "([^"]+)" finished with result:\s*(.*)', re.S)
 SERVER_RESTART_RE = re.compile(
-    r"All your subagents and background tasks have been stopped due to server restart",
-    re.I,
+    r"\A(?:\[Notice\]\s*)?All your subagents and background tasks have been stopped due to server restart\."
+    r"(?:\s+If you want a subagent to continue working, (?:please |you (?:must|can|will need to|need to) )?"
+    r"send (?:(?:it|them) (?:a|another|a new) message|a message to (?:it|them))\.)?\Z",
 )
 WAIT_FILLER_RE = re.compile(
-    r"(?:正在等待|正在等[^\n]{0,30}(?:返回|结果|完成)|等待[^\n]{0,30}(?:返回|结果)|waiting for [^\n]{0,40} to finish)",
+    r"(?:(?:正在等(?:待)?|仍在等待)(?:[^，,：:。；;！？!?\n]{0,24}(?:返回|结果|完成|复核|回复|结束))?"
+    r"|(?:still )?waiting for [\w /'-]{1,40} to (?:finish|complete|return|reply))",
     re.I,
 )
+WAIT_JUDGMENT_RE = re.compile(
+    r"不代表|不是|并非|不能|不可|禁止|不要|必须|如果|若|但是|但|因为|所以|意味着|失败|报错|回滚|损坏"
+    r"|并不|不等于|等于|需要|必需|要求|条件|前提|才能|才算|代表|说明"
+    r"|并且|以及|否则|已发现|已确认"
+    r"|\b(?:does not mean|doesn['’]t mean|not|never|if|unless|do not|don['’]t|failed|error|corrupt\w*"
+    r"|is|are|was|were|be|required|needed|must|should|means|before|after)\b",
+    re.I,
+)
+READ_WINDOW_RE = re.compile(r"\bShowing lines (\d+)-(\d+) of (\d+)\b", re.I)
+READ_FAILURE_RE = re.compile(r"Permission denied|No such file|FileNotFoundError|cannot open|failed to read|is a directory", re.I)
 DIALOGUE_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+)$")
 CMD_PATH_TOKEN_RE = re.compile(r"""(?:["']([^"'\r\n]{3,220})["']|([A-Za-z0-9_./\\~:-]{3,180}))""")
 BACKTICK_RUN_RE = re.compile(r"`+")
-FENCE_LINE_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+FENCE_LINE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 SYS_MSG_WRAPPER_RE = re.compile(
     r"\A\s*The following is a <SYSTEM_MESSAGE>[^\n]*\n+(?:<SYSTEM_MESSAGE>\s*\n*)?",
     re.S,
@@ -223,6 +242,10 @@ class FileTouch:
     is_dep: bool = False
     ranges: list[tuple[int, int]] = field(default_factory=list)
     edit_anchors: list[str] = field(default_factory=list)
+    has_full_read: bool = False
+    last_modified_step: int = -1
+    read_file_sha256: str = ""
+    read_file_bytes: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -232,21 +255,34 @@ class FileTouch:
             "is_scratch": self.is_scratch,
             "via_cmd": self.via_cmd,
             "is_dep": self.is_dep,
-            "ranges": [list(r) for r in self.ranges[-16:]],
+            "ranges": [list(r) for r in merge_intervals(self.ranges, 10**9, gap=1)],
             "edit_anchors": self.edit_anchors[-6:],
+            "has_full_read": self.has_full_read,
+            "last_modified_step": self.last_modified_step,
+            "read_file_sha256": self.read_file_sha256,
+            "read_file_bytes": self.read_file_bytes,
         }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> FileTouch:
+        last_step = int(d.get("last_step", 0))
+        modified = bool(d.get("modified"))
+        via_cmd = bool(d.get("via_cmd"))
+        ranges = [(int(r[0]), int(r[1])) for r in (d.get("ranges") or d.get("read_ranges") or [])
+                  if isinstance(r, (list, tuple)) and len(r) == 2]
         return cls(
             path=str(d.get("path", "")),
-            last_step=int(d.get("last_step", 0)),
-            modified=bool(d.get("modified", False)),
+            last_step=last_step,
+            modified=modified,
             is_scratch=bool(d.get("is_scratch", False)),
-            via_cmd=bool(d.get("via_cmd", False)),
+            via_cmd=via_cmd,
             is_dep=bool(d.get("is_dep", False)),
-            ranges=[(int(r[0]), int(r[1])) for r in (d.get("ranges") or []) if isinstance(r, list) and len(r) == 2],
+            ranges=ranges,
             edit_anchors=[str(a) for a in (d.get("edit_anchors") or [])],
+            has_full_read=bool(d.get("has_full_read", not (modified or via_cmd or ranges))),
+            last_modified_step=int(d.get("last_modified_step", last_step if modified else -1)),
+            read_file_sha256=str(d.get("read_file_sha256") or ""),
+            read_file_bytes=int(d.get("read_file_bytes") or 0),
         )
 
 
@@ -260,6 +296,7 @@ class SubagentRecord:
     status: str = "Running"
     prompt_head: str = ""
     reply_excerpt: str = ""
+    is_running: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -271,19 +308,22 @@ class SubagentRecord:
             "status": self.status,
             "prompt_head": self.prompt_head,
             "reply_excerpt": slice_utf8_head(self.reply_excerpt, 8000),
+            "is_running": self.is_running,
         }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> SubagentRecord:
+        status = str(d.get("status", "Running"))
         return cls(
             cid=str(d.get("cid", "")),
             role=str(d.get("role", "subagent")),
             subagent_type=str(d.get("subagent_type", "agent")),
             spawn_step=int(d.get("spawn_step", 0)),
             last_step=int(d.get("last_step", 0)),
-            status=str(d.get("status", "Running")),
+            status=status,
             prompt_head=str(d.get("prompt_head", "")),
             reply_excerpt=str(d.get("reply_excerpt", d.get("reply", ""))),
+            is_running=bool(d.get("is_running", status.startswith(("Running", "Added", "Messaged")))),
         )
 
 
@@ -449,6 +489,89 @@ def downgrade_md_headings(text: str) -> str:
     return "\n".join(out)
 
 
+def close_unbalanced_fences(text: str) -> str:
+    open_fence = ""
+    for line in text.splitlines():
+        match = FENCE_LINE_RE.match(line)
+        if match:
+            marker, rest = match.groups()
+            if not open_fence:
+                open_fence = marker
+            elif marker[0] == open_fence[0] and len(marker) >= len(open_fence) and not rest.strip():
+                open_fence = ""
+    return text + ("\n" + open_fence if open_fence else "")
+
+
+def _clip_dialogue_turn(text: str, max_bytes: int, head_ratio: float, marker: str) -> str:
+    if utf8_len(text) <= max_bytes:
+        return text
+    lines = text.splitlines(keepends=True)
+    if not any(FENCE_LINE_RE.match(line) for line in lines):
+        return clip_utf8_head_tail(text, max_bytes, head_ratio, marker)
+
+    def render(budget: int) -> str:
+        head = slice_utf8_head(text, int(budget * head_ratio))
+        tail = slice_utf8_tail(text, budget - int(budget * head_ratio))
+        head_end = len(head)
+        tail_start = len(text) - len(tail)
+        offset = 0
+        open_fence = ""
+        tail_fence = ""
+        for line in lines:
+            line_end = offset + len(line)
+            if tail_start == offset:
+                tail_fence = open_fence
+                break
+            fence = FENCE_LINE_RE.match(line.rstrip("\r\n"))
+            next_fence = open_fence
+            if fence:
+                run, info = fence.groups()
+                if not open_fence:
+                    next_fence = run
+                elif run[0] == open_fence[0] and len(run) >= len(open_fence) and not info.strip():
+                    next_fence = ""
+                if offset < head_end < line_end:
+                    head = text[:offset]
+            if offset < tail_start < line_end:
+                tail_fence = next_fence if fence else open_fence
+                if fence:
+                    tail = text[line_end:]
+                break
+            open_fence = next_fence
+            offset = line_end
+
+        if tail and tail_fence:
+            first, _, rest = tail.partition("\n")
+            closing = FENCE_LINE_RE.match(first.rstrip("\r"))
+            if closing and closing[1].startswith(tail_fence) and not closing[2].strip():
+                tail = rest  # The retained tail starts with a closing delimiter; there is no code to reopen.
+            else:
+                tail = tail_fence + "\n" + tail
+        return close_unbalanced_fences(head.rstrip("\r\n")) + "\n" + marker + "\n" + close_unbalanced_fences(tail)
+
+    budget = max_bytes - utf8_len(marker) - 2
+    if budget <= 0:
+        return slice_utf8_head(marker, max_bytes)
+    for _ in range(3):
+        rendered = render(budget)
+        overflow = utf8_len(rendered) - max_bytes
+        if overflow <= 0:
+            return rendered
+        budget = max(0, budget - overflow)
+    return marker
+
+
+def strip_wait_filler(text: str) -> str:
+    """Remove only standalone wait clauses while preserving substantive text and punctuation."""
+    clauses = re.split(r"([，,。；;！？!?\n]+|\.(?=\s|$))", text)
+    kept = []
+    for idx in range(0, len(clauses), 2):
+        clause = clauses[idx]
+        if WAIT_JUDGMENT_RE.search(clause) or not WAIT_FILLER_RE.fullmatch(clause.strip()):
+            kept.append(clause + (clauses[idx + 1] if idx + 1 < len(clauses) else ""))
+    return "".join(kept).strip()
+
+
 def strip_system_wrapper(content: str) -> str:
     """Strip Antigravity host <SYSTEM_MESSAGE> preamble without touching subagent payloads."""
     s = (content or "").lstrip()
@@ -460,24 +583,28 @@ def strip_system_wrapper(content: str) -> str:
     return s
 
 
+def parse_outer_system_message(scontent: str) -> tuple[str, str] | None:
+    body = re.sub(r"\s*</SYSTEM_MESSAGE>\s*\Z", "", strip_system_wrapper(scontent))
+    match = OUTER_SYSTEM_MSG_RE.match(body)
+    return (match.group(1), match.group(2)) if match else None
+
+
+def _system_message_first_line(content: str) -> str:
+    return strip_system_wrapper(content).partition("\n")[0]
+
+
 def is_recall_system_msg(content: str) -> bool:
     """Strict header-anchored check for host-injected agy-recall messages; never matches subagent quotes."""
-    if not content:
+    first_line = _system_message_first_line(content)
+    if first_line.startswith("[Message] "):
         return False
-    if SUBAGENT_MSG_RE.search(content):
-        return False
-    body = strip_system_wrapper(content)
-    return any(body.startswith(p) for p in MARKER_SCAN_PREFIXES)
+    return bool(RECALL_HEADER_V4_RE.match(first_line) or RECALL_HEADER_LEGACY_RE.match(first_line))
 
 
 def is_nudge_system_msg(content: str) -> bool:
     """Strict header-anchored check for agy-recall high-water nudges; never matches subagent quotes."""
-    if not content:
-        return False
-    if SUBAGENT_MSG_RE.search(content):
-        return False
-    body = strip_system_wrapper(content)
-    return any(body.startswith(p) for p in NUDGE_SCAN_PREFIXES)
+    first_line = _system_message_first_line(content)
+    return not first_line.startswith("[Message] ") and first_line.startswith(NUDGE_SCAN_PREFIXES)
 
 
 def is_abs_file_path(path_str: str) -> bool:
@@ -521,8 +648,11 @@ def normalize_workspace_uri(raw: str) -> str:
     if s.startswith("file://"):
         parsed = urlparse(s)
         p = unquote(parsed.path or "")
-        if os.name == "nt" and len(p) >= 3 and p[0] == "/" and p[2] == ":":
-            p = p[1:]
+        if os.name == "nt":
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                p = f"//{parsed.netloc}{p}"
+            elif len(p) >= 3 and p[0] == "/" and p[2] == ":":
+                p = p[1:]
         s = p
     return norm_path_key(s)
 
@@ -797,9 +927,9 @@ def extract_markdown_outline(text: str, max_headings: int = 8) -> str:
 
 def merge_intervals(intervals: list[tuple[int, int]], total_lines: int, gap: int = 10) -> list[tuple[int, int]]:
     valid = [
-        (max(1, min(total_lines, a)), max(1, min(total_lines, b)))
+        (max(1, a), min(total_lines, b))
         for a, b in intervals
-        if a <= b and total_lines > 0
+        if a <= b and total_lines > 0 and b >= 1 and a <= total_lines
     ]
     if not valid:
         return []
@@ -831,9 +961,9 @@ def compute_unread_intervals(read_ranges: list[tuple[int, int]], total_lines: in
     return unread
 
 
-def format_intervals(intervals: list[tuple[int, int]], limit: int = 6) -> str:
+def format_intervals(intervals: list[tuple[int, int]], limit: int = 6, *, empty: str = "none") -> str:
     if not intervals:
-        return "none"
+        return empty
     parts = [f"{a}-{b}" if a != b else str(a) for a, b in intervals[:limit]]
     if len(intervals) > limit:
         parts.append(f"+{len(intervals) - limit} more")
@@ -854,6 +984,31 @@ def _render_line_windows(lines: list[str], windows: list[tuple[int, int]], total
     return "\n".join(chunks)
 
 
+def _fit_numbered_excerpt(text: str, max_bytes: int) -> str:
+    if utf8_len(text) <= max_bytes:
+        return text
+    header, *body = text.split("\n")
+    marker = "... [excerpt clipped; use read_file with StartLine/EndLine] ..."
+    available = max_bytes - utf8_len(header) - utf8_len(marker) - 1
+    if available < 0:
+        return header if utf8_len(header) <= max_bytes else ""
+    head: list[str] = []
+    tail: list[str] = []
+    head_bytes = 0
+    for line in body:
+        size = utf8_len(line) + 1
+        if head_bytes + size > (available * 2) // 3:
+            break
+        head.append(line)
+        head_bytes += size
+    for line in reversed(body[len(head):]):
+        available -= utf8_len(line) + 1
+        if available < head_bytes:
+            break
+        tail.append(line)
+    return "\n".join((header, *head, marker, *reversed(tail)))
+
+
 def inspect_file_meta(touch: FileTouch) -> dict[str, Any] | None:
     """Read live file metadata (line count, UTF-8 size, short SHA-256, read/unread coverage)."""
     try:
@@ -866,7 +1021,9 @@ def inspect_file_meta(touch: FileTouch) -> dict[str, Any] | None:
     lines = text.splitlines()
     total = len(lines)
     sha12 = hashlib.sha256(raw).hexdigest()[:12]
-    read_merged = merge_intervals(touch.ranges, total, gap=1) if touch.ranges else ([] if touch.via_cmd else [(1, min(total, 800))])
+    read_merged = []
+    if _read_snapshot_matches(touch, raw):
+        read_merged = merge_intervals(touch.ranges, total, gap=1)
     unread_merged = compute_unread_intervals(read_merged, total)
     return {
         "path": touch.path,
@@ -886,20 +1043,25 @@ def read_file_smart_with_meta(
     meta = preloaded if preloaded is not None else inspect_file_meta(touch)
     if meta is None:
         return None, None
-    text: str = meta["text"]
     lines: list[str] = meta["lines"]
     total: int = meta["total_lines"]
     sha12: str = meta["sha256"]
 
     if total == 0:
-        clipped = clip_utf8_head_tail(text, max_bytes, 0.68, "... [truncated in middle; read_file for full content] ...")
-        return clipped, {"total_lines": 0, "sha256": sha12, "mounted_ranges": [], "full": True}
+        return None, None
+
+    def with_mounted_ranges(rendered: str) -> tuple[str | None, dict[str, Any]]:
+        numbers = [int(n) for n in re.findall(r"^(\d+):[ \t]", rendered, re.M)]
+        mounted = merge_intervals([(n, n) for n in numbers], total, gap=1)
+        return rendered or None, {
+            "total_lines": total, "sha256": sha12, "mounted_ranges": mounted, "full": mounted == [(1, total)],
+        }
 
     # Try exact numbered full file first so line numbers match read_file consistently.
     full_header = f"// Total lines: {total} (full file, sha256:{sha12})\n"
     numbered_full = full_header + "\n".join(f"{ln}: {line}" for ln, line in enumerate(lines, start=1))
     if utf8_len(numbered_full) <= max_bytes:
-        return numbered_full, {"total_lines": total, "sha256": sha12, "mounted_ranges": [(1, total)], "full": True}
+        return with_mounted_ranges(numbered_full)
 
     focus_windows: list[tuple[int, int]] = []
     for anchor in reversed(touch.edit_anchors[-6:]):
@@ -923,15 +1085,7 @@ def read_file_smart_with_meta(
             selected = merge_intervals(selected + [(max(1, total - 35), total)], total, gap=5)
         header_note = f"// Total lines: {total} (head/tail numbered excerpt, sha256:{sha12})\n"
         out = _render_line_windows(lines, selected, total, header_note)
-        if utf8_len(out) <= max_bytes:
-            return out, {"total_lines": total, "sha256": sha12, "mounted_ranges": selected, "full": False}
-        clipped = clip_utf8_head_tail(
-            out,
-            max(128, max_bytes),
-            0.68,
-            "... [excerpt clipped to fit budget; use read_file with StartLine/EndLine] ...",
-        )
-        return clipped, {"total_lines": total, "sha256": sha12, "mounted_ranges": selected, "full": False}
+        return with_mounted_ranges(_fit_numbered_excerpt(out, max_bytes))
 
     selected = [(1, min(total, 30))]
     header_note = f"// Total lines: {total} (range-aware excerpt, sha256:{sha12})\n"
@@ -950,10 +1104,7 @@ def read_file_smart_with_meta(
             break
 
     out = _render_line_windows(lines, selected, total, header_note)
-    if utf8_len(out) <= max_bytes:
-        return out, {"total_lines": total, "sha256": sha12, "mounted_ranges": selected, "full": False}
-    clipped = clip_utf8_head_tail(out, max_bytes, 0.7, "... [excerpt clipped to fit budget] ...")
-    return clipped, {"total_lines": total, "sha256": sha12, "mounted_ranges": selected, "full": False}
+    return with_mounted_ranges(_fit_numbered_excerpt(out, max_bytes))
 
 
 def read_file_smart(touch: FileTouch, max_bytes: int) -> str | None:
@@ -995,10 +1146,12 @@ def read_first_step_info(jsonl_path: Path) -> tuple[int, float | None] | None:
                 if not raw.strip():
                     continue
                 obj = json.loads(raw.decode("utf-8", "replace"))
+                if not isinstance(obj, dict):
+                    continue
                 sidx = obj.get("step_index")
-                if isinstance(sidx, int):
+                if type(sidx) is int:
                     return sidx, parse_iso_epoch(obj.get("created_at"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
     return None
 
@@ -1049,8 +1202,10 @@ def find_step_epoch_in_transcript(jsonl_path: Path, target_step: int) -> tuple[i
                 obj = json.loads(raw.decode("utf-8", "replace"))
             except json.JSONDecodeError:
                 continue
+            if not isinstance(obj, dict):
+                continue
             sidx = obj.get("step_index")
-            if not isinstance(sidx, int):
+            if type(sidx) is not int:
                 continue
             if last_step is None:
                 last_step = sidx
@@ -1069,10 +1224,10 @@ def find_step_epoch_in_transcript(jsonl_path: Path, target_step: int) -> tuple[i
                         obj = json.loads(raw.decode("utf-8", "replace"))
                     except json.JSONDecodeError:
                         continue
-                    if obj.get("step_index") == target_step:
+                    if isinstance(obj, dict) and obj.get("step_index") == target_step:
                         return (last_step or target_step), parse_iso_epoch(obj.get("created_at"))
         return None
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 
@@ -1152,25 +1307,67 @@ def load_history_fork_hints(brain_dir: Path) -> tuple[dict[str, set[str]], list[
     return cid_workspaces, fork_events, explicit_parents
 
 
-def validate_cached_ancestors(cached: Any, cur_first_step: int) -> list[dict[str, Any]] | None:
+def validate_cached_ancestors(
+    cached: Any, cur_first_step: int, *, brain_dir: Path | None = None,
+    cur_cid: str = "", explicit_parents: dict[str, str] | None = None,
+    cur_first_epoch: float | None = None,
+) -> list[dict[str, Any]] | None:
     if not isinstance(cached, list) or not cached:
         return None
     cleaned: list[dict[str, Any]] = []
+    seg_epochs: list[tuple[float | None, float | None]] = []
+    seen = {cur_cid}
     for item in cached:
         if not isinstance(item, dict):
             return None
         p_str, cid, s_min, s_max = item.get("path"), item.get("cid"), item.get("min_step"), item.get("max_step")
         if (
             not isinstance(p_str, str) or not isinstance(cid, str)
-            or not isinstance(s_min, int) or not isinstance(s_max, int)
-            or s_min > s_max or not Path(p_str).is_file()
+            or type(s_min) is not int or type(s_max) is not int
+            or not 0 <= s_min <= s_max or cid in seen
         ):
             return None
+        path = Path(p_str)
+        if (path.name not in {"transcript_full.jsonl", "transcript.jsonl"}
+                or path.parent.name != "logs" or path.parent.parent.name != ".system_generated"
+                or infer_cid_from_transcript_path(path) != cid):
+            return None
+        if brain_dir is not None:
+            try:
+                if path.resolve(strict=True).parents[3] != brain_dir.resolve():
+                    return None
+            except (OSError, RuntimeError, IndexError, ValueError):
+                return None
+        first_info = read_first_step_info(path)
+        if first_info is None or first_info[0] != s_min:
+            return None
+        hit = find_step_epoch_in_transcript(path, s_max)
+        if hit is None:
+            return None
+        seen.add(cid)
         cleaned.append({"cid": cid, "path": p_str, "min_step": s_min, "max_step": s_max})
+        seg_epochs.append((first_info[1], hit[1]))
     for idx in range(len(cleaned) - 1):
         if cleaned[idx]["max_step"] + 1 != cleaned[idx + 1]["min_step"]:
             return None
-    return cleaned if cleaned[-1]["max_step"] + 1 == cur_first_step else None
+    if cleaned[-1]["max_step"] + 1 != cur_first_step:
+        return None
+    if cur_first_epoch is not None:
+        next_child_epoch: float | None = cur_first_epoch
+        for first_ep, prev_ep in reversed(seg_epochs):
+            if next_child_epoch is not None and prev_ep is not None and prev_ep > next_child_epoch + 5.0:
+                return None
+            next_child_epoch = first_ep
+    if explicit_parents:
+        child = cur_cid
+        for segment in reversed(cleaned):
+            parent = segment["cid"]
+            if explicit_parents.get(child, parent) != parent:
+                return None
+            child = parent
+        if cleaned[0]["min_step"] > 0 and explicit_parents.get(child):
+            return None
+    return cleaned
 
 
 def resolve_fork_ancestors(full_path: Path, cached_ancestors: Any = None) -> list[dict[str, Any]]:
@@ -1178,10 +1375,6 @@ def resolve_fork_ancestors(full_path: Path, cached_ancestors: Any = None) -> lis
     if first_info is None or first_info[0] <= 0:
         return []
     cur_first_step, cur_first_epoch = first_info
-    valid_cache = validate_cached_ancestors(cached_ancestors, cur_first_step)
-    if valid_cache is not None:
-        return valid_cache
-
     parts = full_path.parts
     if len(parts) < 5 or parts[-2] != "logs" or parts[-3] != ".system_generated":
         return []
@@ -1191,6 +1384,22 @@ def resolve_fork_ancestors(full_path: Path, cached_ancestors: Any = None) -> lis
 
     cid_workspaces, fork_events, explicit_parents = load_history_fork_hints(brain_dir)
     cur_cid = infer_cid_from_transcript_path(full_path)
+    valid_cache = validate_cached_ancestors(
+        cached_ancestors, cur_first_step, brain_dir=brain_dir, cur_cid=cur_cid,
+        explicit_parents=explicit_parents, cur_first_epoch=cur_first_epoch,
+    )
+    if valid_cache is not None:
+        child = cur_cid
+        for segment in reversed(valid_cache):
+            parent = segment["cid"]
+            expected = explicit_parents.get(child)
+            child_ws = cid_workspaces.get(child, set())
+            parent_ws = cid_workspaces.get(parent, set())
+            if not expected and child_ws and parent_ws and child_ws.isdisjoint(parent_ws):
+                break
+            child = parent
+        else:
+            return valid_cache
     visited: set[str] = {cur_cid}
     ancestors_rev: list[dict[str, Any]] = []
     child_cid, child_first_step, child_first_epoch = cur_cid, cur_first_step, cur_first_epoch
@@ -1201,7 +1410,7 @@ def resolve_fork_ancestors(full_path: Path, cached_ancestors: Any = None) -> lis
         need_prev = child_first_step - 1
         child_ws = cid_workspaces.get(child_cid, set())
         expected_parent = explicit_parents.get(child_cid, "")
-        best_score: tuple[int, int, int, int, float] | None = None
+        best_score: tuple[int, int, int, float] | None = None
         best_seg: tuple[str, Path, int, float | None] | None = None
 
         try:
@@ -1212,6 +1421,11 @@ def resolve_fork_ancestors(full_path: Path, cached_ancestors: Any = None) -> lis
         for cand_dir in cand_dirs:
             cand_cid = cand_dir.name
             if cand_cid in visited or not cand_dir.is_dir():
+                continue
+            if expected_parent and cand_cid != expected_parent:
+                continue
+            cand_ws = cid_workspaces.get(cand_cid, set())
+            if not expected_parent and child_ws and cand_ws and child_ws.isdisjoint(cand_ws):
                 continue
             cand_logs = cand_dir / ".system_generated" / "logs"
             cand_full = cand_logs / "transcript_full.jsonl"
@@ -1233,17 +1447,15 @@ def resolve_fork_ancestors(full_path: Path, cached_ancestors: Any = None) -> lis
             else:
                 time_delta = 1e9
 
-            explicit_match = int(bool(expected_parent and cand_cid == expected_parent))
             fork_cmd_match = int(any(
                 fcid == cand_cid
                 and (prev_epoch is None or fts >= prev_epoch - 5.0)
                 and (child_first_epoch is None or fts <= child_first_epoch + 5.0)
                 for fcid, fts in fork_events
             ))
-            cand_ws = cid_workspaces.get(cand_cid, set())
             same_ws = int(bool(child_ws and cand_ws and (child_ws & cand_ws)))
             exact_tip = int(cand_last_step == need_prev)
-            score = (explicit_match, fork_cmd_match, same_ws, exact_tip, -time_delta)
+            score = (fork_cmd_match, same_ws, exact_tip, -time_delta)
             if best_score is None or score > best_score:
                 best_score = score
                 best_seg = (cand_cid, cand_full, cand_first[0], cand_first[1])
@@ -1280,7 +1492,7 @@ def find_transcript_files(payload: dict[str, Any]) -> tuple[Path | None, Path | 
         return None, None, None
     logs_dir = compact_path.parent
     full_path = logs_dir / "transcript_full.jsonl"
-    return compact_path, (full_path if full_path.is_file() else compact_path), logs_dir / "recall_state.json"
+    return compact_path, full_path, logs_dir / "recall_state.json"
 
 
 def resolve_cid_to_transcript(cid_or_prefix: str) -> Path | None:
@@ -1309,24 +1521,53 @@ def resolve_cid_to_transcript(cid_or_prefix: str) -> Path | None:
 
 
 def scan_compact_tail(
-    compact_path: Path, prev_offset: int, prev_cp: int | None, prev_ctx_tokens: int = 0
-) -> tuple[int | None, int, int, int, bool]:
-    st_size = compact_path.stat().st_size
-    if st_size == prev_offset and prev_offset > 0:
-        return prev_cp, -1, st_size, prev_ctx_tokens, False
-    use_incremental = False
-    if 0 < prev_offset < st_size:
-        with open(compact_path, "rb") as fb_chk:
-            fb_chk.seek(prev_offset - 1)
-            use_incremental = fb_chk.read(1) == b"\n"
-    latest_cp = prev_cp if use_incremental else None
-    latest_tokens = prev_ctx_tokens if use_incremental else 0
+    compact_path: Path, prev_offset: int, prev_cp: int | None, prev_ctx_tokens: int = 0,
+    prev_prefix_sha: str = "",
+    *, snapshot: os.stat_result | None = None, return_prefix_sha: bool = False,
+) -> tuple[Any, ...]:
+    observed = snapshot if snapshot is not None else compact_path.stat()
+    st_size = observed.st_size
+    latest_cp: int | None = None
+    latest_tokens = 0
     has_nudge = False
     max_step = -1
+    bytes_read = 0
+    scanned_sha = ""
     with open(compact_path, "rb") as fb:
+        hasher = hashlib.sha256()
+        prefix_matches = False
+        last_prev_byte = b""
+        if 0 < prev_offset <= st_size and isinstance(prev_prefix_sha, str) and prev_prefix_sha:
+            rem = prev_offset
+            while rem > 0:
+                chunk = fb.read(min(65536, rem))
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                last_prev_byte = chunk[-1:]
+                rem -= len(chunk)
+            if rem == 0 and hasher.hexdigest() == prev_prefix_sha:
+                prefix_matches = True
+
+        if st_size == prev_offset and prefix_matches:
+            out5 = (prev_cp, -1, prev_offset, prev_ctx_tokens, False)
+            return (*out5, prev_prefix_sha) if return_prefix_sha else out5
+
+        use_incremental = prefix_matches and 0 < prev_offset < st_size and last_prev_byte == b"\n"
         if use_incremental:
-            fb.seek(prev_offset)
-        for raw_line in fb:
+            latest_cp = prev_cp
+            latest_tokens = prev_ctx_tokens
+            bytes_read = prev_offset
+        else:
+            fb.seek(0)
+            hasher = hashlib.sha256()
+
+        while True:
+            raw_line = fb.readline()
+            if not raw_line:
+                break
+            hasher.update(raw_line)
+            bytes_read += len(raw_line)
             if not raw_line.strip():
                 continue
             need_parse = (
@@ -1338,9 +1579,12 @@ def scan_compact_tail(
             if need_parse:
                 try:
                     obj = json.loads(raw_line.decode("utf-8", "replace"))
+                    if not isinstance(obj, dict):
+                        continue
                     sidx = obj.get("step_index", -1)
-                    if isinstance(sidx, int):
-                        max_step = max(max_step, sidx)
+                    if type(sidx) is not int or sidx < 0:
+                        continue
+                    max_step = max(max_step, sidx)
                     stype = obj.get("type")
                     if stype == "CHECKPOINT":
                         latest_cp = sidx
@@ -1360,7 +1604,10 @@ def scan_compact_tail(
                 m = re.search(rb'"step_index"\s*:\s*(\d+)', raw_line[:128])
                 if m:
                     max_step = max(max_step, int(m.group(1)))
-    return latest_cp, max_step, st_size, latest_tokens, has_nudge
+        scanned_sha = hasher.hexdigest() if bytes_read > 0 else ""
+
+    out5 = (latest_cp, max_step, bytes_read, latest_tokens, has_nudge)
+    return (*out5, scanned_sha) if return_prefix_sha else out5
 
 
 def _split_section_fence_safe(sec: str, limit_b: int) -> list[str]:
@@ -1373,42 +1620,57 @@ def _split_section_fence_safe(sec: str, limit_b: int) -> list[str]:
     open_fence: str | None = None
     open_lang: str = ""
 
-    for ln in sec.splitlines():
-        ln_b = utf8_len(ln) + 1
-        fm = FENCE_LINE_RE.match(ln.strip())
-        # Reserve space to safely close an open fence if we need to flush.
-        close_reserve = (utf8_len(open_fence) + 2) if open_fence else 0
-
-        if ln_b > limit_b - close_reserve - 16:
-            if cur_lines:
-                if open_fence:
-                    cur_lines.append(open_fence)
-                blocks.append("\n".join(cur_lines))
-                cur_lines = [f"{open_fence}{open_lang}"] if open_fence else []
-                cur_b = utf8_len(cur_lines[0]) + 1 if cur_lines else 0
-            chunk_ln = slice_utf8_head(ln, max(64, limit_b - close_reserve - 32))
-            cur_lines.append(chunk_ln)
-            cur_b += utf8_len(chunk_ln) + 1
-            continue
-
-        if cur_b + ln_b + close_reserve > limit_b and cur_lines:
+    def flush() -> None:
+        nonlocal cur_lines, cur_b
+        if cur_lines:
             if open_fence:
                 cur_lines.append(open_fence)
             blocks.append("\n".join(cur_lines))
-            cur_lines = [f"{open_fence}{open_lang}"] if open_fence else []
-            cur_b = utf8_len(cur_lines[0]) + 1 if cur_lines else 0
+        cur_lines = [open_fence + open_lang] if open_fence else []
+        cur_b = utf8_len(cur_lines[0]) + 1 if cur_lines else 0
 
-        cur_lines.append(ln)
-        cur_b += ln_b
+    for ln in sec.splitlines():
+        fm = FENCE_LINE_RE.match(ln)
+        next_fence, next_lang = open_fence, open_lang
         if fm:
-            marker = fm.group(1)
-            rest = fm.group(2).strip()
+            marker, rest = fm.groups()
             if open_fence is None:
-                open_fence = marker
-                open_lang = rest
-            elif marker[0] == open_fence[0] and len(marker) >= len(open_fence) and not rest:
-                open_fence = None
-                open_lang = ""
+                # Bound the opening metadata so reopening this fence leaves space for code and a closer.
+                info_cap = max(0, limit_b // 2 - 2 * utf8_len(marker) - 2)
+                if utf8_len(rest) > info_cap:
+                    rest = slice_utf8_head(rest, info_cap).rstrip()
+                    ln = ln[:fm.start(2)] + rest
+                next_fence, next_lang = marker, rest
+            elif marker[0] == open_fence[0] and len(marker) >= len(open_fence) and not rest.strip():
+                next_fence, next_lang = None, ""
+                if utf8_len(ln) + 1 > limit_b // 2:
+                    ln = open_fence
+
+        ln_b = utf8_len(ln) + 1
+        close_reserve = utf8_len(next_fence) if next_fence else 0
+        reopen_bytes = utf8_len(open_fence + open_lang) + 1 if open_fence else 0
+        fits_fresh = reopen_bytes + ln_b + close_reserve <= limit_b
+        if fits_fresh and cur_b + ln_b + close_reserve > limit_b:
+            flush()
+        if cur_b + ln_b + close_reserve <= limit_b:
+            cur_lines.append(ln)
+            cur_b += ln_b
+            open_fence, open_lang = next_fence, next_lang
+            continue
+
+        # Long content lines may span parts. Reopen the surrounding fence on every part.
+        raw = ln.encode("utf-8")
+        offset = 0
+        close_reserve = utf8_len(open_fence) if open_fence else 0
+        while offset < len(raw):
+            if cur_b > reopen_bytes and limit_b - cur_b - close_reserve - 1 < 4:
+                flush()
+            window = max(4, limit_b - cur_b - close_reserve - 1)
+            piece, offset, _, done = slice_utf8_window(raw, offset, window)
+            cur_lines.append(piece)
+            cur_b += utf8_len(piece) + 1
+            if not done:
+                flush()
 
     if cur_lines:
         if open_fence:
@@ -1490,6 +1752,70 @@ def _parse_pos_int(val: Any) -> int | None:
         return None
 
 
+def _read_snapshot_matches(touch: FileTouch, raw: bytes) -> bool:
+    if not touch.read_file_sha256:
+        return True
+    size = touch.read_file_bytes
+    if len(raw) < size or hashlib.sha256(raw[:size]).hexdigest() != touch.read_file_sha256:
+        return False
+    # An append can extend a previously read final line instead of adding a new one.
+    return len(raw) == size or raw[size - 1:size] in (b"\n", b"\r") or raw[size:size + 1] in (b"\n", b"\r")
+
+
+def _clear_read_coverage(touch: FileTouch) -> None:
+    touch.ranges.clear()
+    touch.has_full_read = False
+    touch.read_file_sha256 = ""
+    touch.read_file_bytes = 0
+
+
+def _record_read(touch: FileTouch, start: int | None, end: int | None, content: str) -> None:
+    try:
+        raw = Path(touch.path).read_bytes()
+        total = len(raw.decode("utf-8").splitlines())
+    except (OSError, UnicodeDecodeError):
+        raw, total = b"", 0
+
+    window = READ_WINDOW_RE.search(content)
+    if window:
+        first, last, reported_total = map(int, window.groups())
+        if not 1 <= first <= last <= reported_total:
+            return
+    else:
+        first = start or 1
+        last = min(total, end or (first + 160 if start else 800))
+        reported_total = total
+        if last < first:
+            return
+
+    if not _read_snapshot_matches(touch, raw):
+        _clear_read_coverage(touch)
+    touch.ranges.append((first, last))
+    touch.has_full_read = (start is None and end is None and first == 1 and last == reported_total)
+    if raw:
+        touch.read_file_sha256 = hashlib.sha256(raw).hexdigest()
+        touch.read_file_bytes = len(raw)
+
+
+def _generic_tool_index(obj: dict[str, Any], pending: deque[tuple[int, str]]) -> int | None:
+    if not pending:
+        return None
+    ident = obj.get("tool_call_id") or obj.get("toolCallId")
+    if ident:
+        ident = str(ident)
+        for item in pending:
+            if item[1] == ident:
+                pending.remove(item)
+                return item[0]
+        return None
+    return pending.popleft()[0]
+
+
+def _tool_result_slots(tool_calls: list[dict[str, Any]]) -> deque[tuple[int, str]]:
+    return deque((i, str(call.get("id") or call.get("tool_call_id") or call.get("toolCallId") or ""))
+                 for i, call in enumerate(tool_calls))
+
+
 def _clean_tool_output(raw: str, max_bytes: int) -> tuple[str, str]:
     exit_code = ""
     m = TOOL_TS_HEADER_RE.match(raw or "")
@@ -1499,6 +1825,14 @@ def _clean_tool_output(raw: str, max_bytes: int) -> tuple[str, str]:
     if not cleaned:
         return "", exit_code
     return clip_utf8_head_tail(cleaned, max_bytes, head_ratio=0.35, marker="... [tool output middle omitted] ..."), exit_code
+
+
+def _make_tool_arc(call: int, result: int, sig: str, status: str, raw: str, task_id: str = "") -> dict[str, Any]:
+    output, exit_code = _clean_tool_output(raw, 8_000)
+    return {
+        "call_step": call, "res_step": result, "sig": sig, "status": status,
+        "exit_code": exit_code, "output": output, "task_id": task_id,
+    }
 
 
 def _select_file_touches(
@@ -1513,7 +1847,9 @@ def _select_file_touches(
     cmd_ws: list[FileTouch] = []
     scratch_fallback: list[FileTouch] = []
     dep_fallback: list[FileTouch] = []
-    for k, ft in sorted(touch_map.items(), key=lambda item: item[1].last_step, reverse=True):
+    for k, ft in sorted(touch_map.items(), key=lambda item: (
+        item[1].last_modified_step if modified_only else item[1].last_step
+    ), reverse=True):
         if k in exclude_keys:
             continue
         if modified_only and not ft.modified:
@@ -1565,7 +1901,7 @@ def discover_brain_artifacts(segments: list[dict[str, Any]], touched_artifacts: 
                 pkey = norm_path_key(cstr)
                 if pkey in candidates or not is_eligible_text_file(cstr):
                     continue
-                candidates[pkey] = (cstr, _prio(child.name.lower()), int(child.stat().st_mtime) % 100000)
+                candidates[pkey] = (cstr, _prio(child.name.lower()), -1)
         except OSError:
             continue
 
@@ -1610,28 +1946,32 @@ def _locate_checkpoint_and_guard(full_path: Path, up_to_checkpoint_step: int | N
     last_cp: int | None = None
     with open(full_path, "rb") as fb:
         for raw in fb:
-            if not raw.strip():
-                continue
             if b'"CHECKPOINT"' not in raw and b"AGY-RECALL" not in raw and b"POST-COMPACT REHYDRATION" not in raw:
-                if up_to_checkpoint_step is not None:
-                    m = re.search(rb'"step_index"\s*:\s*(\d+)', raw[:128])
-                    if m and int(m.group(1)) > up_to_checkpoint_step:
-                        break
                 continue
             try:
                 obj = json.loads(raw.decode("utf-8", "replace"))
             except json.JSONDecodeError:
                 continue
-            step_idx = obj.get("step_index", -1)
-            if up_to_checkpoint_step is not None and step_idx > up_to_checkpoint_step:
-                break
+            if not isinstance(obj, dict):
+                continue
+            step_idx = obj.get("step_index")
             stype = obj.get("type")
-            if stype == "CHECKPOINT":
-                checkpoints.append(step_idx)
-                cp_contents[step_idx] = str(obj.get("content") or "")
+            if stype == "CHECKPOINT" and type(step_idx) is int:
                 last_cp = step_idx
-            elif stype == "SYSTEM_MESSAGE" and last_cp is not None:
-                if is_recall_system_msg(str(obj.get("content") or "")):
+                if up_to_checkpoint_step is None or step_idx <= up_to_checkpoint_step:
+                    checkpoints.append(step_idx)
+                    cp_contents[step_idx] = str(obj.get("content") or "")
+            elif stype == "SYSTEM_MESSAGE":
+                content = str(obj.get("content") or "")
+                if type(step_idx) is not int or not is_recall_system_msg(content):
+                    continue
+                header = _system_message_first_line(content)
+                m_v4 = RECALL_HEADER_V4_RE.match(header)
+                if m_v4:
+                    cp_num = int(m_v4.group(1))
+                    if cp_num in cp_contents and step_idx > cp_num:
+                        already_rehydrated_after.add(cp_num)
+                elif RECALL_HEADER_LEGACY_RE.match(header) and last_cp is not None and step_idx > last_cp:
                     already_rehydrated_after.add(last_cp)
     if not checkpoints:
         return [], "", False
@@ -1707,7 +2047,7 @@ def _load_verified_capture(cap_path: Path, expected_sha256: str | None = None) -
             f"Capture digest mismatch for '{cap_path.name}': expected {expected_sha256[:12]}..., got {actual[:12]}..."
         )
     doc = json.loads(raw.decode("utf-8"))
-    if not isinstance(doc, dict) or doc.get("schema_version") != CAPTURE_SCHEMA_VERSION:
+    if not isinstance(doc, dict) or doc.get("schema_version") not in (LEGACY_CAPTURE_SCHEMA_VERSION, CAPTURE_SCHEMA_VERSION):
         raise ValueError(f"Unsupported or corrupted capture schema in '{cap_path.name}'")
     return doc, actual
 
@@ -1717,15 +2057,15 @@ def _load_previous_capture_if_verified(
     sealed_cache: dict[str, Any] | None,
     target_cp: int,
     cur_cid: str,
-    lineage_len: int,
+    segments: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Verify prior immutable capture (preferred) or legacy sealed_cache before incremental reuse."""
+    """Verify a v2 capture before skipping transcript history."""
     if not isinstance(sealed_cache, dict):
         return None
     up_to = sealed_cache.get("up_to_step")
-    if not isinstance(up_to, int) or not (0 < up_to < target_cp):
+    if type(up_to) is not int or not (0 < up_to < target_cp):
         return None
-    if sealed_cache.get("lineage_len") != lineage_len:
+    if sealed_cache.get("lineage_len") != len(segments):
         return None
 
     cap_path_s = sealed_cache.get("capture_path")
@@ -1737,19 +2077,22 @@ def _load_previous_capture_if_verified(
         if cpath.is_file():
             try:
                 doc, _ = _load_verified_capture(cpath, expected_sha256=cap_sha)
+                if doc.get("schema_version") != CAPTURE_SCHEMA_VERSION:
+                    return None
                 meta = doc.get("meta") or {}
                 if meta.get("conversation_id") != cur_cid:
                     return None
-                if isinstance(prefix_bytes, int) and isinstance(prefix_sha, str):
-                    if _prefix_digest_up_to(full_path, prefix_bytes) != prefix_sha:
-                        return None
+                saved_lineage = meta.get("fork_lineage")
+                if isinstance(saved_lineage, list) and saved_lineage[:-1] != segments[:-1]:
+                    return None
+                if (type(prefix_bytes) is not int or not isinstance(prefix_sha, str) or not prefix_sha
+                        or _prefix_digest_up_to(full_path, prefix_bytes) != prefix_sha):
+                    return None
                 return {"kind": "capture", "up_to_step": up_to, "doc": doc}
-            except (OSError, ValueError, json.JSONDecodeError):
+            except (OSError, ValueError, AttributeError):
                 return None
 
-    # Fallback compatibility for legacy v3 recall_state.json sealed_cache (only if prefix intact or absent).
-    if "users" in sealed_cache and "episodes" in sealed_cache:
-        return {"kind": "legacy", "up_to_step": up_to, "cache": sealed_cache}
+    # Unversioned inline legacy sealed_cache lacks v2 tool-arc & modified-step metadata; force full replay once.
     return None
 
 
@@ -1776,12 +2119,16 @@ def build_rehydration(
     sealed_cache: dict[str, Any] | None = None,
     profile: str | None = None,
     write_capture: bool = True,
+    *,
+    require_exact_checkpoint: bool = False,
 ) -> tuple[str, dict[str, Any]] | None:
     checkpoints, target_cp_content, is_already_done = _locate_checkpoint_and_guard(full_path, up_to_checkpoint_step)
     if not checkpoints:
         return None
     target_cp = checkpoints[-1]
-    if up_to_checkpoint_step is None and is_already_done:
+    if require_exact_checkpoint and up_to_checkpoint_step is not None and target_cp != up_to_checkpoint_step:
+        return None
+    if (up_to_checkpoint_step is None or require_exact_checkpoint) and is_already_done:
         return None
 
     active_profile = resolve_profile(profile)
@@ -1808,9 +2155,10 @@ def build_rehydration(
     skill_touches: dict[str, tuple[str, int]] = {}
     artifact_touches: dict[str, tuple[str, int]] = {}
     subagents: dict[str, SubagentRecord] = {}
-    prior_tool_arcs: list[tuple[int, int, str, str, str]] = []
+    recent_tool_arcs: list[dict[str, Any]] = []
+    open_bg_tasks: dict[str, dict[str, Any]] = {}
 
-    prior = _load_previous_capture_if_verified(full_path, sealed_cache, target_cp, cur_cid, len(segments))
+    prior = _load_previous_capture_if_verified(full_path, sealed_cache, target_cp, cur_cid, segments)
     if prior is not None:
         sealed_step = int(prior["up_to_step"])
         if prior["kind"] == "capture":
@@ -1840,6 +2188,19 @@ def build_rehydration(
                 if isinstance(sb_d, dict) and sb_d.get("cid"):
                     sb_obj = SubagentRecord.from_dict(sb_d)
                     subagents[sb_obj.cid] = sb_obj
+            for saved_arc in pdoc.get("tool_arcs") or []:
+                if not isinstance(saved_arc, dict) or type(saved_arc.get("res_step")) is not int:
+                    continue
+                arc = dict(saved_arc)
+                tid = str(arc.get("task_id") or "")
+                if arc.get("status") == "RUNNING" and not tid:
+                    match = BG_TASK_ID_RE.search(str(arc.get("output") or ""))
+                    tid = match.group(1) if match else ""
+                arc["task_id"] = tid
+                if arc.get("status") == "RUNNING" and tid:
+                    open_bg_tasks[tid] = arc
+                elif arc.get("status") != "RUNNING":
+                    recent_tool_arcs.append(arc)
         else:
             sc = prior["cache"]
             for u_item in sc.get("users") or []:
@@ -1869,7 +2230,9 @@ def build_rehydration(
     pending_subagent_spawns: list[tuple[int, str, str, str]] = []
     pending_ask_questions: list[tuple[int, str]] = []
     pending_tools: list[str] = []
-    recent_tool_arcs: list[tuple[int, int, str, str, str]] = list(prior_tool_arcs)
+    result_slots: deque[tuple[int, str]] = deque()
+    pending_reads: dict[int, tuple[FileTouch, int | None, int | None, int]] = {}
+    pending_send_messages: dict[int, tuple[str, int]] = {}
     last_call_step = -1
     last_call_sig = ""
     last_tool_calls_meta: list[str] = []
@@ -1908,6 +2271,9 @@ def build_rehydration(
             cur_ep = None
 
     for seg_idx, seg in enumerate(segments):
+        result_slots.clear()
+        pending_reads.clear()
+        pending_send_messages.clear()
         seg_path = Path(seg["path"])
         seg_min = max(int(seg["min_step"]), sealed_step + 1)
         seg_max = min(int(seg["max_step"]), target_cp - 1)
@@ -1951,16 +2317,22 @@ def build_rehydration(
                         dialogue_raw.append((step_idx, "user", f"[Step {step_idx} | User]:\n{utext}", utext))
                     pending_tools.clear()
                     last_tool_calls_meta.clear()
+                    result_slots.clear()
+                    pending_reads.clear()
+                    pending_send_messages.clear()
                 elif stype == "PLANNER_RESPONSE":
                     _ensure_ep(step_idx)
                     tcs = obj.get("tool_calls") or []
                     last_tool_calls_meta = [str(tc.get("name") or "?") for tc in tcs]
                     if tcs:
+                        result_slots = _tool_result_slots(tcs)
+                        pending_reads.clear()
+                        pending_send_messages.clear()
                         sig = summarize_tool_calls(tcs)
                         pending_tools.append(sig)
                         last_call_step = step_idx
                         last_call_sig = sig
-                        for tc in tcs:
+                        for tool_idx, tc in enumerate(tcs):
                             tname = str(tc.get("name") or "")
                             args = tc.get("args") or {}
                             if tname == "invoke_subagent":
@@ -1992,9 +2364,8 @@ def build_rehydration(
                                         cur_ep.importance += 20
                             elif tname == "send_message":
                                 rec = str(args.get("Recipient") or "").strip()
-                                if rec in subagents:
-                                    subagents[rec].last_step = step_idx
-                                    subagents[rec].status = f"Messaged @ step {step_idx}"
+                                if rec:
+                                    pending_send_messages[tool_idx] = (rec, step_idx)
                             elif tname == "run_command":
                                 cmd_str = str(args.get("CommandLine") or "")
                                 if "git commit" in cmd_str and cur_ep is not None:
@@ -2040,7 +2411,9 @@ def build_rehydration(
                                     ft.last_step = step_idx
                                     ft.via_cmd = False
                                     if tname in ("edit_file", "write_file"):
+                                        _clear_read_coverage(ft)
                                         ft.modified = True
+                                        ft.last_modified_step = step_idx
                                         if cur_ep is not None:
                                             cur_ep.importance += 25
                                             if flabel not in cur_ep.mod_files:
@@ -2052,13 +2425,9 @@ def build_rehydration(
                                     elif tname == "read_file":
                                         if cur_ep is not None and flabel not in cur_ep.ref_files and flabel not in cur_ep.mod_files:
                                             cur_ep.ref_files.append(flabel)
-                                        sl = _parse_pos_int(args.get("StartLine"))
-                                        el = _parse_pos_int(args.get("EndLine"))
-                                        if sl is not None or el is not None:
-                                            s_val = sl or 1
-                                            e_val = el or (s_val + 160)
-                                            if e_val >= s_val:
-                                                ft.ranges.append((s_val, e_val))
+                                        pending_reads[tool_idx] = (
+                                            ft, _parse_pos_int(args.get("StartLine")), _parse_pos_int(args.get("EndLine")), step_idx,
+                                        )
                     mcontent = str(obj.get("content") or "").strip()
                     if mcontent:
                         tool_prefix = ""
@@ -2075,6 +2444,21 @@ def build_rehydration(
                     _ensure_ep(step_idx)
                     gcontent = str(obj.get("content") or "")
                     status_str = str(obj.get("status") or "")
+                    tool_idx = _generic_tool_index(obj, result_slots) if status_str != "RUNNING" or BG_TASK_ID_RE.search(gcontent) else None
+                    if tool_idx is not None:
+                        read = pending_reads.pop(tool_idx, None)
+                        sent = pending_send_messages.pop(tool_idx, None)
+                        if status_str in {"DONE", ""} and read and gcontent.strip() and not READ_FAILURE_RE.search(gcontent):
+                            ft, start, end, call_step = read
+                            if ft.last_modified_step <= call_step:
+                                _record_read(ft, start, end, gcontent)
+                        if status_str == "DONE" and sent:
+                            recipient, call_step = sent
+                            agent = subagents.get(recipient)
+                            if agent and agent.last_step <= call_step:
+                                agent.last_step = call_step
+                                agent.status = f"Messaged @ step {call_step}"
+                                agent.is_running = True
                     if status_str == "ERROR" and cur_ep is not None:
                         cur_ep.importance += 20
                         cur_ep.error_steps.append(step_idx)
@@ -2100,41 +2484,43 @@ def build_rehydration(
                             )
                             if cur_ep is not None:
                                 cur_ep.subagents.append(f"{srole}({scid[:8]})")
-                    if is_last_seg and step_idx >= max(seg_min, target_cp - 10):
+                    m_task = BG_TASK_ID_RE.search(gcontent) if status_str == "RUNNING" else None
+                    if m_task:
+                        tid = m_task.group(1)
+                        open_bg_tasks[tid] = _make_tool_arc(last_call_step, step_idx, last_call_sig, status_str, gcontent, tid)
+                    elif status_str != "RUNNING" and is_last_seg and step_idx >= max(seg_min, target_cp - 10):
                         only_reads = bool(last_tool_calls_meta) and all(n == "read_file" for n in last_tool_calls_meta)
                         if gcontent and (status_str == "ERROR" or not only_reads):
-                            recent_tool_arcs.append((last_call_step, step_idx, last_call_sig, status_str, gcontent))
+                            recent_tool_arcs.append(_make_tool_arc(last_call_step, step_idx, last_call_sig, status_str, gcontent))
                 elif stype == "SYSTEM_MESSAGE":
                     scontent = str(obj.get("content") or "")
                     if is_recall_system_msg(scontent) or is_nudge_system_msg(scontent):
                         continue
-                    m_bg = BG_TASK_DONE_RE.search(scontent)
-                    if m_bg:
-                        tid = m_bg.group(2).strip()
-                        res_body = re.sub(r"\s*</SYSTEM_MESSAGE>\s*\Z", "", m_bg.group(3)).strip()
+                    outer = parse_outer_system_message(scontent)
+                    sender_id, reply_body = outer if outer else ("", "")
+                    reply_body = reply_body.strip()
+                    m_bg = BG_TASK_DONE_RE.match(reply_body) if re.search(r"/task-\d+\Z", sender_id) else None
+                    if m_bg and sender_id == m_bg.group(1):
+                        tid, res_body = m_bg.groups()
+                        arc = open_bg_tasks.pop(tid, None)
+                        if arc is None:
+                            continue
                         res_body = re.sub(r"\n+Log:\s+file://[^\n]+\s*\Z", "", res_body).strip()
                         m_ec = re.search(r"Command exited with code (\d+)\.", res_body)
                         new_status = "ERROR" if (m_ec and m_ec.group(1) != "0") else "DONE"
-                        for a_idx in range(len(recent_tool_arcs) - 1, -1, -1):
-                            cstep, gstep, csig, gstatus, gtext = recent_tool_arcs[a_idx]
-                            if gstatus == "RUNNING" and tid in gtext:
-                                recent_tool_arcs[a_idx] = (cstep, step_idx, csig, new_status, res_body)
-                                break
+                        recent_tool_arcs.append(_make_tool_arc(arc["call_step"], step_idx, arc["sig"], new_status, res_body, tid))
                         continue
-                    if SERVER_RESTART_RE.search(scontent):
-                        for a_idx in range(len(recent_tool_arcs)):
-                            cstep, gstep, csig, gstatus, gtext = recent_tool_arcs[a_idx]
-                            if gstatus == "RUNNING":
-                                recent_tool_arcs[a_idx] = (cstep, gstep, csig, "STOPPED (server restart)", gtext)
+                    if sender_id.lower() == "system" and SERVER_RESTART_RE.match(reply_body):
+                        for arc in open_bg_tasks.values():
+                            recent_tool_arcs.append({**arc, "res_step": step_idx, "status": "STOPPED (server restart)"})
+                        open_bg_tasks.clear()
                         for srec in subagents.values():
-                            if srec.status == "Running":
+                            if srec.is_running:
+                                srec.last_step = step_idx
                                 srec.status = f"Stopped (server restart @ step {step_idx})"
+                                srec.is_running = False
                         continue
-                    m_msg = SUBAGENT_MSG_RE.search(scontent)
-                    if m_msg:
-                        sender_id = m_msg.group(1).strip()
-                        reply_body = m_msg.group(2).strip()
-                        reply_body = re.sub(r"\s*</SYSTEM_MESSAGE>\s*\Z", "", reply_body).strip()
+                    if SUBAGENT_ID_RE.fullmatch(sender_id):
                         if is_subagent and not parent_brief_captured and step_idx <= 4:
                             parent_brief_captured = True
                             _flush_ep(step_idx - 1)
@@ -2158,6 +2544,7 @@ def build_rehydration(
                             rec.last_step = step_idx
                             rec.status = f"Completed/Replied @ step {step_idx}"
                             rec.reply_excerpt = reply_body
+                            rec.is_running = False
                     elif is_subagent and not parent_brief_captured and step_idx <= 4:
                         body_clean = strip_system_wrapper(scontent)
                         body_clean = re.sub(r"\s*</SYSTEM_MESSAGE>\s*\Z", "", body_clean).strip()
@@ -2228,13 +2615,12 @@ def build_rehydration(
             "sha256": ssha[:12], "outline": extract_markdown_outline(raw_s),
         })
 
-    capture_tool_arcs: list[dict[str, Any]] = []
-    for cstep, gstep, csig, gstatus, gtext in recent_tool_arcs[-8:]:
-        cleaned_arc, ec = _clean_tool_output(gtext, 8_000)
-        capture_tool_arcs.append({
-            "call_step": cstep, "res_step": gstep, "sig": csig,
-            "status": gstatus, "exit_code": ec, "output": cleaned_arc,
-        })
+    # A restart can close several arcs at one step. Keep each task independently.
+    unique_arcs = {(a["call_step"], a["res_step"], a["task_id"]): a for a in recent_tool_arcs}
+    recent_tool_arcs = sorted(unique_arcs.values(), key=lambda a: a["res_step"])
+    capture_tool_arcs = sorted(
+        [*recent_tool_arcs[-8:], *open_bg_tasks.values()], key=lambda a: a["res_step"]
+    )
 
     prefix_sha = _prefix_digest_up_to(full_path, prefix_bytes_at_cp) if prefix_bytes_at_cp > 0 else None
     capture_doc: dict[str, Any] = {
@@ -2280,32 +2666,31 @@ def build_rehydration(
     recent_turn_cap_b = int(pcfg.get("recent_turn_max_bytes", RECENT_TURN_MAX_BYTES))
     older_turn_cap_b = int(pcfg.get("older_turn_max_bytes", OLDER_TURN_MAX_BYTES))
     max_dialogue_turns = int(pcfg.get("max_dialogue_turns", 40))
-    kept_turns: list[str] = []
+    kept_turns: list[tuple[int, str]] = []
     verbatim_user_steps_in_sec4: set[int] = set()
     used_turns_b = 0
     for rev_idx, (s_idx, role, entry, raw_t) in enumerate(reversed(dialogue_raw)):
-        is_wait_filler = (
-            role == "assistant"
-            and "(Tools run:" not in entry
-            and len(raw_t) <= 260
-            and bool(WAIT_FILLER_RE.search(raw_t))
-        )
-        if is_wait_filler and rev_idx > 0:
-            continue
+        if (rev_idx > 0 and role == "assistant" and "(Tools run:" not in entry
+                and len(raw_t) <= 260 and not any(FENCE_LINE_RE.match(ln) for ln in raw_t.splitlines())):
+            substantive = strip_wait_filler(raw_t)
+            if not substantive:
+                continue
+            if substantive != raw_t:
+                entry = f"[Step {s_idx} | Assistant]:\n{substantive}"
         if len(kept_turns) >= max_dialogue_turns:
             break
         is_recent = len(kept_turns) < recent_verbatim_cap
         if is_recent or role in ("user", "fork", "tools"):
             cap_b = recent_turn_cap_b if is_recent else 1_100
-            clipped = clip_utf8_head_tail(entry, cap_b, 0.72, "...[turn clipped]...")
+            clipped = _clip_dialogue_turn(entry, cap_b, 0.72, "...[turn clipped]...")
         else:
-            clipped = clip_utf8_head_tail(entry, older_turn_cap_b, 0.68, "...[earlier report condensed]...")
-        clipped = downgrade_md_headings(clipped)
+            clipped = _clip_dialogue_turn(entry, older_turn_cap_b, 0.68, "...[earlier report condensed]...")
+        clipped = close_unbalanced_fences(downgrade_md_headings(clipped))
         c_bytes = utf8_len(clipped) + 2
         if used_turns_b + c_bytes > dialogue_budget and kept_turns:
             break
-        kept_turns.append(clipped)
-        if role == "user" and "...[turn clipped]..." not in clipped and utf8_len(raw_t) >= IN_VIEW_DEDUP_MIN_BYTES:
+        kept_turns.append((s_idx, clipped))
+        if role == "user" and clipped == entry and utf8_len(raw_t) >= IN_VIEW_DEDUP_MIN_BYTES:
             verbatim_user_steps_in_sec4.add(s_idx)
         used_turns_b += c_bytes
     kept_turns.reverse()
@@ -2406,11 +2791,16 @@ def build_rehydration(
     # Section 2B: Immediate Pre-Compaction Closed Tool Arcs (call signature + exit code + output)
     tool_snap_blocks: list[str] = []
     used_snap_b = 0
-    for arc_idx, (cstep, gstep, csig, gstatus, gtext) in enumerate(reversed(recent_tool_arcs[-3:])):
+    for arc in reversed(recent_tool_arcs[-3:]):
         rem_b = BUDGET_TOOL_SNAPSHOT_BYTES - used_snap_b
         if rem_b < 320:
             break
-        cleaned, exit_code = _clean_tool_output(gtext, min(BUDGET_SINGLE_TOOL_BYTES, rem_b - 120))
+        cstep, gstep, csig, gstatus = arc["call_step"], arc["res_step"], arc["sig"], arc["status"]
+        exit_code = arc["exit_code"]
+        cleaned = clip_utf8_head_tail(
+            arc["output"], min(BUDGET_SINGLE_TOOL_BYTES, rem_b - 120),
+            head_ratio=0.35, marker="... [tool output middle omitted] ...",
+        )
         if cleaned:
             st_parts = []
             if gstatus and gstatus != "DONE":
@@ -2428,8 +2818,8 @@ def build_rehydration(
     # Section 2C: Range-Aware Active Workspace Files + Unread File Coverage Map (LoopX Progressive + Shrink Guard)
     exclude_non_code = set(skill_touches.keys()) | set(artifact_touches.keys())
     all_mod_touches = _select_file_touches(file_touches, exclude_non_code, int(pcfg["max_mod_files"]), modified_only=True)
-    mod_touches = [ft for ft in all_mod_touches if (target_cp - ft.last_step) <= STALE_MOD_FILE_STEP_GAP]
-    stale_mod_touches = [ft for ft in all_mod_touches if (target_cp - ft.last_step) > STALE_MOD_FILE_STEP_GAP]
+    mod_touches = [ft for ft in all_mod_touches if (target_cp - ft.last_modified_step) <= STALE_MOD_FILE_STEP_GAP]
+    stale_mod_touches = [ft for ft in all_mod_touches if (target_cp - ft.last_modified_step) > STALE_MOD_FILE_STEP_GAP]
     used_file_keys = exclude_non_code | {norm_path_key(ft.path) for ft in all_mod_touches}
     ref_candidates = _select_file_touches(file_touches, used_file_keys, max(8, int(pcfg["max_ref_files"]) + 4), modified_only=False)
 
@@ -2445,8 +2835,8 @@ def build_rehydration(
             continue
         file_meta_cache[fkey] = meta
         indexed_ref_lines.append(
-            f"- [Mod @ step {ft.last_step} | {meta['total_lines']} lines | sha256:{meta['sha256']}] "
-            f"`{ft.path}` | read: [{format_intervals(meta['read_ranges'])}] | unread: [{format_intervals(meta['unread_ranges'])}]"
+            f"- [Mod @ step {ft.last_modified_step} | {meta['total_lines']} lines | sha256:{meta['sha256']}] "
+            f"`{ft.path}` | read: [{format_intervals(meta['read_ranges'], empty='')}] | unread: [{format_intervals(meta['unread_ranges'])}]"
         )
 
     for ft in ref_candidates:
@@ -2484,10 +2874,11 @@ def build_rehydration(
         if meta is None:
             continue
         role_t = "Mod" if ft.modified else "Ref"
-        read_s = format_intervals(meta["read_ranges"])
+        touch_step = ft.last_modified_step if ft.modified else ft.last_step
+        read_s = format_intervals(meta["read_ranges"], empty="" if ft.modified else "none")
         unread_s = format_intervals(meta["unread_ranges"])
         indexed_ref_lines.append(
-            f"- [{role_t} @ step {ft.last_step} | {meta['total_lines']} lines | sha256:{meta['sha256']}] "
+            f"- [{role_t} @ step {touch_step} | {meta['total_lines']} lines | sha256:{meta['sha256']}] "
             f"`{ft.path}` | read: [{read_s}] | unread: [{unread_s}]"
         )
         if len(indexed_ref_lines) >= 16:
@@ -2497,13 +2888,14 @@ def build_rehydration(
     used_files_b = 0
     for role_label, items in (("Modified", mod_touches), ("Referenced", inline_refs)):
         for ft in items:
+            touch_step = ft.last_modified_step if ft.modified else ft.last_step
             rem_b = files_budget - used_files_b
             if rem_b < 800:
                 meta = file_meta_cache.get(norm_path_key(ft.path))
                 if meta is not None:
                     indexed_ref_lines.append(
-                        f"- [{role_label[:3]} @ step {ft.last_step} | {meta['total_lines']} lines | sha256:{meta['sha256']}] "
-                        f"`{ft.path}` | read: [{format_intervals(meta['read_ranges'])}] | unread: [{format_intervals(meta['unread_ranges'])}]"
+                        f"- [{role_label[:3]} @ step {touch_step} | {meta['total_lines']} lines | sha256:{meta['sha256']}] "
+                        f"`{ft.path}` | read: [{format_intervals(meta['read_ranges'], empty='' if ft.modified else 'none')}] | unread: [{format_intervals(meta['unread_ranges'])}]"
                     )
                 continue
             pre = file_meta_cache.get(norm_path_key(ft.path))
@@ -2511,7 +2903,7 @@ def build_rehydration(
             if excerpt and emeta:
                 via_tag = " via cmd" if ft.via_cmd else (" dep" if ft.is_dep else "")
                 rng_tag = "full" if emeta["full"] else f"lines {format_intervals(emeta['mounted_ranges'])}"
-                hdr = f"### [{role_label}{via_tag} @ step {ft.last_step} | sha256:{emeta['sha256']} | {rng_tag} / {emeta['total_lines']}] `{ft.path}`"
+                hdr = f"### [{role_label}{via_tag} @ step {touch_step} | sha256:{emeta['sha256']} | {rng_tag} / {emeta['total_lines']}] `{ft.path}`"
                 blk = f"{hdr}\n{wrap_code_block(excerpt)}"
                 file_blocks.append(blk)
                 used_files_b += utf8_len(blk) + 2
@@ -2527,7 +2919,7 @@ def build_rehydration(
         kept_map_lines.append(ml)
         used_map_b += mb
 
-    # Section 3: Brain Root Artifacts (always inline priority) + Deduplicated Active Skills/Specs (with Shrink Guard)
+    # Section 3: Reserve the active-skill slot before spending the rest of the shared budget.
     seen_doc_ids: set[str] = set()
     seen_doc_shas: set[str] = set()
     doc_blocks: list[str] = []
@@ -2539,11 +2931,18 @@ def build_rehydration(
     max_active_inline_skills = int(pcfg.get("max_active_inline_skills", 0))
     active_inline_skills_used = 0
 
-    combined_docs = [("Brain Artifact", p, st, idx) for idx, (p, st) in enumerate(brain_arts)] + [
-        ("Skill/Spec", p, st, idx) for idx, (p, st) in enumerate(sorted_skills)
-    ]
+    def is_recent_skill(step: int) -> bool:
+        return step >= 0 and 0 <= target_cp - step <= active_skill_gap
 
-    for kind_label, spath, sstep, raw_idx in combined_docs:
+    recent_skills = []
+    other_skills = []
+    for path, step in sorted_skills:
+        group = recent_skills if max_active_inline_skills and is_recent_skill(step) else other_skills
+        group.append(("Skill/Spec", path, step))
+    # Keep Brain artifacts ahead of other skills in the displayed section.
+    brain_docs = [("Brain Artifact", path, step) for path, step in brain_arts]
+    inline_artifacts: list[str] = []
+    for kind_label, spath, sstep in (*recent_skills, *brain_docs, *other_skills):
         if not is_eligible_text_file(spath):
             continue
         try:
@@ -2558,18 +2957,19 @@ def build_rehydration(
         seen_doc_shas.add(ssha)
 
         doc_bytes = len(raw_b)
-        step_note = f"step {sstep}" if sstep < 90000 else "active"
+        step_note = "active" if sstep < 0 else f"step {sstep}"
         outline_headings = int(pcfg.get("skill_outline_headings", 8))
         is_hot_active_skill = False
         # Apply LoopX Shrink Guard + Recency Filter for Skills/Specs (Brain Artifacts stay inline unless over budget)
         if kind_label == "Skill/Spec":
-            is_distant = (target_cp - sstep) > 25 if sstep < 90000 else False
-            is_stale_skill = (target_cp - sstep) > STALE_SKILL_STEP_GAP if sstep < 90000 else False
+            skill_gap = target_cp - sstep
+            is_distant = sstep >= 0 and skill_gap > 25
+            is_stale_skill = sstep >= 0 and skill_gap > STALE_SKILL_STEP_GAP
             is_hot_active_skill = (
                 bool(pcfg["index_all_skills"])
                 and max_active_inline_skills > 0
                 and active_inline_skills_used < max_active_inline_skills
-                and (sstep >= 90000 or (target_cp - sstep) <= active_skill_gap)
+                and is_recent_skill(sstep)
             )
             want_fold = (
                 (bool(pcfg["index_all_skills"]) and not is_hot_active_skill)
@@ -2589,6 +2989,8 @@ def build_rehydration(
                 continue
 
         rem_b = docs_budget - used_docs_b
+        header = f"### [{kind_label} · {step_note} | sha256:{ssha[:12]}] `{spath}`"
+        body_budget = min(single_doc_cap, rem_b - utf8_len(header) - 11)
         if rem_b < 700:
             outline = extract_markdown_outline(raw_doc, max_headings=outline_headings)
             indexed_skill_lines.append(
@@ -2598,15 +3000,23 @@ def build_rehydration(
             continue
         clipped_doc = clip_utf8_head_tail(
             raw_doc,
-            min(single_doc_cap, rem_b - 140),
+            body_budget,
             0.72,
             "... [document middle omitted; read_file for details] ...",
         )
-        blk = f"### [{kind_label} · {step_note} | sha256:{ssha[:12]}] `{spath}`\n{wrap_code_block(clipped_doc)}"
-        doc_blocks.append(blk)
+        blk = f"{header}\n{wrap_code_block(clipped_doc)}"
+        if utf8_len(blk) + 2 > rem_b:
+            outline = extract_markdown_outline(raw_doc, max_headings=outline_headings)
+            indexed_skill_lines.append(
+                f"- [{kind_label} · {step_note} | {doc_bytes:,} B | sha256:{ssha[:12]}] `{spath}`"
+                + (f" — {outline}" if outline else "")
+            )
+            continue
+        (inline_artifacts if kind_label == "Brain Artifact" else doc_blocks).append(blk)
         used_docs_b += utf8_len(blk) + 2
         if kind_label == "Skill/Spec" and is_hot_active_skill:
             active_inline_skills_used += 1
+    doc_blocks = inline_artifacts + doc_blocks
 
     # Trim skill index lines to profile budget (sorted_skills is already newest-first)
     skill_idx_budget = int(pcfg.get("skill_index_bytes", 4_800))
@@ -2622,12 +3032,13 @@ def build_rehydration(
     indexed_skill_lines = kept_skill_idx
 
     # Tier 3 Episode Directory Stubs for earlier episodes not fully covered by verbatim Tier 1
-    if len(dialogue_raw) >= recent_verbatim_cap:
-        verbatim_cutoff = dialogue_raw[-recent_verbatim_cap][0]
-    elif is_subagent and len(episodes) > 1:
+    if len(kept_turns) < recent_verbatim_cap and is_subagent and len(episodes) > 1:
+        # Sparse worker dialogue does not describe the intervening tool-only phases.
         verbatim_cutoff = target_cp
+    elif kept_turns:
+        verbatim_cutoff = kept_turns[-min(len(kept_turns), recent_verbatim_cap)][0]
     else:
-        verbatim_cutoff = 0
+        verbatim_cutoff = target_cp
     ep_budget = int(pcfg.get("episode_index_bytes", BUDGET_EPISODE_INDEX_BYTES))
     stub_lines: list[str] = []
     used_stub_b = 0
@@ -2669,13 +3080,13 @@ def build_rehydration(
     header_tag = f"{MARKER_PREFIX} | checkpoint={target_cp} | profile={active_profile}{cap_tag}{lineage_tag}"
     pinned_opening = (
         "**HANDOFF & PROGRESSIVE READING PROTOCOL**:\n"
-        "1. `<CONTEXT_SUMMARY>` above is a lossy summary; this opening + immutable capture (`"
+        "1. `<CONTEXT_SUMMARY>` above is a lossy summary. The structured checkpoint snapshot (`"
         + (cap_path.name if cap_path else "in-memory")
-        + f"`, `sha256:{cap_sha[:12]}`) and `transcript_full.jsonl` are lossless ground truth.\n"
+        + f"`, `sha256:{cap_sha[:12]}`) holds the request timeline, decisions, subagent summaries, up to 8 recent closed tool arcs with 8,000 B of output each, open background tasks, file/skill metadata and outlines, and the episode directory.\n"
         "2. Inline file excerpts in §2 show **live disk state with exact line numbers & `sha256`** — **do NOT re-run `read_file` on already-mounted line ranges** unless the file changed.\n"
         "3. Large read-only files appear in the **File Coverage Map** with `read` / `unread` line intervals — continue reading unread ranges directly without re-scanning read prefixes.\n"
         "4. Completed `Tool Arcs`, `Decisions`, and `Subagent` reports in §2 already finished before compaction — build on them directly.\n"
-        "5. Never guess folded details: for folded Indexed Skills or unread Coverage Map ranges, run `read_file` or Recall CLI (`--list`, `--select`/`--expand`, `--step N --offset B`).\n\n"
+        "5. Use `--list` / `--select` for the structured snapshot, and `--step` / `--expand` / `--search` for `transcript_full.jsonl` raw history (use `--step N --offset B` to page through a multi-KB stack trace losslessly). Use `read_file` on live disk for workspace file or skill bodies.\n\n"
         + recall_cli_card
     )
 
@@ -2717,7 +3128,7 @@ def build_rehydration(
     if kept_turns:
         sec4_parts.append(
             f"### Pre-Compaction Dialogue ({len(kept_turns)} entries: recent verbatim, mid-term condensed)\n\n"
-            + "\n\n".join(kept_turns)
+            + "\n\n".join(text for _, text in kept_turns)
         )
     ordered_sections.append("\n\n".join(sec4_parts))
 
@@ -2784,8 +3195,16 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
         reverse=True,
     )
     if captures:
-        doc, actual_sha = _load_verified_capture(captures[0], expected_sha256=expected_sha256)
-        return doc, actual_sha, captures[0]
+        if not expected_sha256:
+            doc, actual_sha = _load_verified_capture(captures[0])
+            return doc, actual_sha, captures[0]
+        for capture in captures:
+            try:
+                doc, actual_sha = _load_verified_capture(capture, expected_sha256=expected_sha256)
+                return doc, actual_sha, capture
+            except (OSError, ValueError):
+                continue
+        raise ValueError(f"Capture digest mismatch: no retained capture matches {expected_sha256[:12]}...")
 
     # No saved capture yet (e.g. session without checkpoint or before v4): build in-memory view.
     cur_cid, segs = _iter_full_lineage_steps(full_path)
@@ -2803,6 +3222,8 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
         sp = Path(seg["path"])
         if not sp.is_file():
             continue
+        result_slots: deque[tuple[int, str]] = deque()
+        pending_reads: dict[int, tuple[FileTouch, int | None, int | None]] = {}
         smin, smax = int(seg["min_step"]), int(seg["max_step"])
         is_anc = seg["cid"] != cur_cid
         with open(sp, "r", encoding="utf-8", errors="replace") as f:
@@ -2820,6 +3241,8 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
                     break
                 stype = obj.get("type")
                 if stype == "USER_INPUT":
+                    result_slots.clear()
+                    pending_reads.clear()
                     ut = extract_user_text(str(obj.get("content") or ""))
                     if ut:
                         if cur_ep is not None:
@@ -2834,9 +3257,11 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
                 elif stype == "PLANNER_RESPONSE":
                     tcs = obj.get("tool_calls") or []
                     if tcs:
+                        result_slots = _tool_result_slots(tcs)
+                        pending_reads.clear()
                         last_call_step = sidx
                         last_call_sig = summarize_tool_calls(tcs)
-                        for tc in tcs:
+                        for tool_idx, tc in enumerate(tcs):
                             tname = str(tc.get("name") or "")
                             args = tc.get("args") or {}
                             fp = args.get("Path")
@@ -2845,15 +3270,20 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
                                 ft = files_map.setdefault(pkey, FileTouch(path=fp, last_step=sidx, is_dep=is_dep_path(fp)))
                                 ft.last_step = sidx
                                 if tname in ("edit_file", "write_file"):
+                                    _clear_read_coverage(ft)
                                     ft.modified = True
+                                    ft.last_modified_step = sidx
                                 elif tname == "read_file":
-                                    sl = _parse_pos_int(args.get("StartLine"))
-                                    el = _parse_pos_int(args.get("EndLine"))
-                                    if sl or el:
-                                        ft.ranges.append((sl or 1, el or ((sl or 1) + 160)))
+                                    pending_reads[tool_idx] = (ft, _parse_pos_int(args.get("StartLine")), _parse_pos_int(args.get("EndLine")))
                 elif stype == "GENERIC":
-                    if str(obj.get("status") or "") == "ERROR":
-                        cleaned, ec = _clean_tool_output(str(obj.get("content") or ""), 4000)
+                    content = str(obj.get("content") or "")
+                    status = str(obj.get("status") or "")
+                    tool_idx = _generic_tool_index(obj, result_slots) if status != "RUNNING" or BG_TASK_ID_RE.search(content) else None
+                    read = pending_reads.pop(tool_idx, None)
+                    if read and status not in {"ERROR", "RUNNING"} and not READ_FAILURE_RE.search(content):
+                        _record_read(*read, content)
+                    if status == "ERROR":
+                        cleaned, ec = _clean_tool_output(content, 4000)
                         tool_arcs.append({
                             "call_step": last_call_step, "res_step": sidx, "sig": last_call_sig,
                             "status": "ERROR", "exit_code": ec, "output": cleaned,
@@ -2862,13 +3292,13 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
                     sc = str(obj.get("content") or "")
                     if is_recall_system_msg(sc) or is_nudge_system_msg(sc):
                         continue
-                    m = SUBAGENT_MSG_RE.search(sc)
-                    if m:
-                        sid = m.group(1)
+                    outer = parse_outer_system_message(sc)
+                    if outer and SUBAGENT_ID_RE.fullmatch(outer[0]):
+                        sid, body = outer
                         subagents_map[sid] = SubagentRecord(
                             cid=sid, role="subagent", subagent_type="agent",
                             spawn_step=sidx, last_step=sidx, status=f"Replied @ step {sidx}",
-                            reply_excerpt=m.group(2).strip(),
+                            reply_excerpt=body.strip(), is_running=False,
                         )
     if cur_ep is not None:
         episodes.append(cur_ep.to_dict())
@@ -3119,11 +3549,12 @@ def _format_archive_step(obj: dict[str, Any], verbose: bool = False) -> str:
     if stype == "SYSTEM_MESSAGE":
         if is_recall_system_msg(content) or is_nudge_system_msg(content):
             return ""
-        m = SUBAGENT_MSG_RE.search(content)
-        if m:
+        outer = parse_outer_system_message(content)
+        if outer and SUBAGENT_ID_RE.fullmatch(outer[0]):
+            sender, reply = outer
             cap = 4500 if verbose else 2000
-            body = clip_utf8_head_tail(m.group(2).strip(), cap, 0.7, "...[subagent message clipped; use `--step N --offset 0`]...")
-            return f"### [Step {sidx} | SUBAGENT `{m.group(1)}`]\n{body}"
+            body = clip_utf8_head_tail(reply.strip(), cap, 0.7, "...[subagent message clipped; use `--step N --offset 0`]...")
+            return f"### [Step {sidx} | SUBAGENT `{sender}`]\n{body}"
     return ""
 
 
@@ -3542,6 +3973,9 @@ def save_state(
     ctx_tokens: int = 0,
     nudge_epoch: int | None = None,
     sealed_cache: dict[str, Any] | None = None,
+    *,
+    checked_prefix_sha256: str | None = None,
+    pending_checkpoint: int | None = None,
 ) -> None:
     try:
         data: dict[str, Any] = {
@@ -3549,6 +3983,10 @@ def save_state(
             "checked_offset": offset,
             "last_ctx_tokens": ctx_tokens,
         }
+        if checked_prefix_sha256:
+            data["checked_prefix_sha256"] = checked_prefix_sha256
+        if pending_checkpoint is not None:
+            data["pending_checkpoint"] = pending_checkpoint
         if nudge_epoch is not None:
             data["last_nudge_epoch"] = nudge_epoch
         if fork_ancestors:
@@ -3564,6 +4002,28 @@ def save_state(
             state_path.write_text(payload_txt, encoding="utf-8")
     except OSError:
         pass
+
+
+def _read_hook_state(path: Path | None) -> tuple[dict[str, Any], bool]:
+    if path is None:
+        return {}, False
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return {}, False
+    if not isinstance(state, dict):
+        return {}, False
+    for key, floor in (("last_rehydrated_checkpoint", 0), ("checked_offset", 0),
+                       ("last_ctx_tokens", 0), ("last_nudge_epoch", -1), ("pending_checkpoint", 0)):
+        value = state.get(key)
+        if value is not None and (type(value) is not int or value < floor):
+            if key in ("last_rehydrated_checkpoint", "checked_offset"):
+                return {}, False
+            state.pop(key)
+    for key, expected_type in (("fork_ancestors", list), ("sealed_cache", dict), ("checked_prefix_sha256", str)):
+        if not isinstance(state.get(key), expected_type):
+            state.pop(key, None)
+    return state, True
 
 
 def run_hook() -> None:
@@ -3587,27 +4047,26 @@ def run_hook() -> None:
 
     legacy_state_path = state_path.parent / "rehydrate_state.json"
     read_state_path = state_path if state_path.is_file() else (legacy_state_path if legacy_state_path.is_file() else None)
-    had_state = read_state_path is not None
-    state: dict[str, Any] = {}
-    if read_state_path is not None:
-        try:
-            state = json.loads(read_state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            had_state = False
-
+    state, had_state = _read_hook_state(read_state_path)
     prev_cp = state.get("last_rehydrated_checkpoint")
-    prev_offset = int(state.get("checked_offset") or 0)
-    prev_tokens = int(state.get("last_ctx_tokens") or 0)
+    prev_offset = state.get("checked_offset") or 0
+    prev_tokens = state.get("last_ctx_tokens") or 0
     nudge_epoch = state.get("last_nudge_epoch")
     cached_ancestors = state.get("fork_ancestors")
     sealed_cache = state.get("sealed_cache")
+    pending_checkpoint = state.get("pending_checkpoint")
 
-    latest_cp, max_step, new_offset, latest_tokens, saw_nudge = scan_compact_tail(
-        compact_path, prev_offset, prev_cp, prev_tokens
+    prev_prefix_sha = state.get("checked_prefix_sha256", "")
+    latest_cp, max_step, new_offset, latest_tokens, saw_nudge, scanned_prefix_sha = scan_compact_tail(
+        compact_path, prev_offset, prev_cp, prev_tokens, prev_prefix_sha, return_prefix_sha=True,
     )
     cur_epoch = latest_cp if latest_cp is not None else -1
     if saw_nudge:
         nudge_epoch = cur_epoch
+
+    def commit(ancestors: list[dict[str, Any]] | None, cache: dict[str, Any] | None) -> None:
+        save_state(state_path, latest_cp, new_offset, ancestors, latest_tokens, nudge_epoch, cache,
+                   checked_prefix_sha256=scanned_prefix_sha)
 
     if latest_cp is None or latest_cp == prev_cp:
         nudge_enabled = os.environ.get("AGY_RECALL_NUDGE", os.environ.get("AGY_REHYDRATE_NUDGE", "1")).strip() != "0"
@@ -3621,9 +4080,10 @@ def run_hook() -> None:
             and event_name == "PreInvocation"
             and latest_tokens >= hw_limit
             and nudge_epoch != cur_epoch
-            and not detect_subagent_transcript(full_path)
+            and not detect_subagent_transcript(full_path if full_path.is_file() else compact_path)
         ):
-            save_state(state_path, latest_cp, new_offset, cached_ancestors, latest_tokens, cur_epoch, sealed_cache)
+            nudge_epoch = cur_epoch
+            commit(cached_ancestors, sealed_cache)
             nudge_msg = (
                 f"{NUDGE_PREFIX} | tokens={latest_tokens}] "
                 "Context usage has crossed ~88% of the window and auto-compaction is approaching. "
@@ -3633,13 +4093,24 @@ def run_hook() -> None:
             print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": nudge_msg}}]}, ensure_ascii=False))
             return
 
-        save_state(state_path, latest_cp, new_offset, cached_ancestors, latest_tokens, nudge_epoch, sealed_cache)
+        commit(cached_ancestors, sealed_cache)
         print("{}")
         return
 
-    if not had_state and max_step > latest_cp and (max_step - latest_cp) > FRESH_CHECKPOINT_MAX_GAP:
+    checkpoints, _, already_done = _locate_checkpoint_and_guard(full_path, latest_cp) if full_path.is_file() else ([], "", False)
+    fresh = max_step - latest_cp <= FRESH_CHECKPOINT_MAX_GAP
+    first_observation = not had_state or (prev_cp is None and prev_offset == 0 and pending_checkpoint is not None)
+    if not checkpoints or checkpoints[-1] != latest_cp:
+        if fresh and pending_checkpoint != latest_cp:
+            save_state(state_path, prev_cp, prev_offset, cached_ancestors, prev_tokens,
+                       state.get("last_nudge_epoch"), sealed_cache,
+                       checked_prefix_sha256=prev_prefix_sha, pending_checkpoint=latest_cp)
+        print("{}")
+        return
+
+    if already_done or (first_observation and not fresh and pending_checkpoint != latest_cp):
         ancestors = resolve_fork_ancestors(full_path, cached_ancestors)
-        save_state(state_path, latest_cp, new_offset, ancestors, latest_tokens, nudge_epoch, sealed_cache)
+        commit(ancestors, sealed_cache)
         print("{}")
         return
 
@@ -3651,15 +4122,15 @@ def run_hook() -> None:
 
     ancestors = resolve_fork_ancestors(full_path, cached_ancestors)
     res = build_rehydration(
-        full_path, ancestors=ancestors, workspace_paths=ws_paths, sealed_cache=sealed_cache
+        full_path, up_to_checkpoint_step=latest_cp, ancestors=ancestors, workspace_paths=ws_paths,
+        sealed_cache=sealed_cache, require_exact_checkpoint=True,
     )
-    new_sealed = res[1].get("sealed_cache") if res is not None else sealed_cache
-    save_state(state_path, latest_cp, new_offset, ancestors, latest_tokens, nudge_epoch, new_sealed)
     if res is None:
         print("{}")
         return
 
     _, stats = res
+    commit(ancestors, stats.get("sealed_cache") or sealed_cache)
     chunks: list[str] = stats.get("chunks") or [res[0]]
     inject_steps = [{"systemMessage": {"systemMessage": chunk}} for chunk in chunks if chunk]
     print(json.dumps({"injectSteps": inject_steps}, ensure_ascii=False))
