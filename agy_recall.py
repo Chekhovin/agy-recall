@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""agy-recall — Antigravity PreInvocation hook + on-demand archive recall CLI (v4).
+"""agy-recall — Antigravity PreInvocation hook + on-demand archive recall CLI (v4.2).
 
 Lossless post-compaction state rehydration, cross-/fork lineage resolution, immutable
 checkpoint captures, LoopX-inspired progressive opening + unread file coverage maps,
-and zero-overhead on-demand archive recall CLI (--list, --select, batch --expand,
-byte-cursor --step pagination, and filtered --search).
+in-process host idle wake-up guard (0 extra hook process), and zero-overhead on-demand
+archive recall CLI (--list, --select, batch --expand, byte-cursor --step pagination,
+and filtered --search).
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import re
 import shlex
 import sqlite3
 import sys
+import time
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -82,6 +84,31 @@ IN_VIEW_DEDUP_MIN_BYTES = 180
 DEFAULT_HIGH_WATER_TOKENS = 450_000
 DEFAULT_PROFILE = "progressive"
 VALID_PROFILES = ("balanced", "progressive", "full")
+
+# Idle wake-up guard (PreInvocation, 0 extra hook process, fail-open)
+DEFAULT_IDLE_GUARD_MODE = "block"  # "block" | "observe" | "off"
+DEFAULT_IDLE_COOLDOWN_SEC = 300
+IDLE_COOLDOWN_MIN_SEC = 60
+IDLE_COOLDOWN_MAX_SEC = 1800
+IDLE_TAIL_WINDOW_BYTES = 131_072
+IDLE_FLUSH_RECHECK_DELAYS_SEC = (0.04, 0.08)
+IDLE_PENDING_MAX_FILES = 32
+IDLE_PENDING_MAX_BYTES = 16_384
+IDLE_PREAMBLE = (
+    "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
+    "It is provided by the system as important information to pay attention to."
+)
+IDLE_MSG_HEADER_RE = re.compile(
+    r"^\[Message\]\s+timestamp=\S+\s+sender=system\s+(?:priority=\S+\s+)?content="
+)
+IDLE_NOTICE_RE = re.compile(
+    r"^\[Notice\]\s+The conversation has been idle for (\d+)m with background tasks or subagents still running\."
+    r"(?: You can check their status or stop anything that is stuck or no longer needed\.)?$"
+)
+IDLE_UUID_FILE_RE = re.compile(
+    r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.IGNORECASE
+)
+USER_REQUEST_TAG_RE = re.compile(r"<USER_REQUEST>([\s\S]*?)</USER_REQUEST>", re.IGNORECASE)
 
 CLI_EXPAND_DEFAULT_BYTES = 12_000
 CLI_EXPAND_VERBOSE_BYTES = 24_000
@@ -4030,6 +4057,7 @@ def save_state(
     *,
     checked_prefix_sha256: str | None = None,
     pending_checkpoint: int | None = None,
+    idle_guard: dict[str, Any] | None = None,
 ) -> None:
     try:
         data: dict[str, Any] = {
@@ -4047,6 +4075,8 @@ def save_state(
             data["fork_ancestors"] = fork_ancestors
         if sealed_cache:
             data["sealed_cache"] = sealed_cache
+        if idle_guard:
+            data["idle_guard"] = idle_guard
         payload_txt = json.dumps(data, indent=2, ensure_ascii=False)
         tmp_path = state_path.with_suffix(".json.tmp")
         try:
@@ -4074,10 +4104,441 @@ def _read_hook_state(path: Path | None) -> tuple[dict[str, Any], bool]:
             if key in ("last_rehydrated_checkpoint", "checked_offset"):
                 return {}, False
             state.pop(key)
-    for key, expected_type in (("fork_ancestors", list), ("sealed_cache", dict), ("checked_prefix_sha256", str)):
+    for key, expected_type in (("fork_ancestors", list), ("sealed_cache", dict),
+                               ("checked_prefix_sha256", str), ("idle_guard", dict)):
         if not isinstance(state.get(key), expected_type):
             state.pop(key, None)
     return state, True
+
+
+def _resolve_idle_guard_mode(env: dict[str, str] | None = None) -> str:
+    e = env if env is not None else os.environ
+    raw = str(e.get("AGY_RECALL_IDLE_GUARD", DEFAULT_IDLE_GUARD_MODE)).strip().lower()
+    if raw in ("off", "0", "false", "no", "disabled"):
+        return "off"
+    if raw in ("observe", "log", "dry-run", "dry_run"):
+        return "observe"
+    if raw in ("block", "1", "true", "yes", "on", ""):
+        return "block"
+    return DEFAULT_IDLE_GUARD_MODE
+
+
+def _resolve_idle_cooldown_sec(env: dict[str, str] | None = None) -> int:
+    e = env if env is not None else os.environ
+    raw = str(e.get("AGY_RECALL_IDLE_COOLDOWN_SEC", str(DEFAULT_IDLE_COOLDOWN_SEC))).strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        return DEFAULT_IDLE_COOLDOWN_SEC
+    return max(IDLE_COOLDOWN_MIN_SEC, min(IDLE_COOLDOWN_MAX_SEC, val))
+
+
+def _parse_non_neg_int(val: Any) -> int | None:
+    if type(val) is int and val >= 0:
+        return val
+    if isinstance(val, str) and val.strip().isdigit():
+        return int(val.strip())
+    return None
+
+
+def _is_subagent_payload(payload: dict[str, Any], env: dict[str, str] | None = None) -> bool:
+    e = env if env is not None else os.environ
+    if str(e.get("ANTIGRAVITY_PARENT_CONVERSATION_ID", "")).strip():
+        return True
+    for flag_key in ("ANTIGRAVITY_SUBAGENT", "ANTIGRAVITY_SWARM_WORKER"):
+        if str(e.get(flag_key, "")).strip().lower() in ("1", "true"):
+            return True
+    bags = [payload]
+    for sub in ("common", "metadata"):
+        obj = payload.get(sub)
+        if isinstance(obj, dict):
+            bags.append(obj)
+    for bag in bags:
+        for bkey in ("subagent", "isSubagent", "is_subagent", "swarmWorker", "isSwarmWorker", "is_swarm_worker"):
+            if bag.get(bkey) is True:
+                return True
+        for skey in ("parentConversationId", "parent_conversation_id", "parentSessionId", "parent_session_id",
+                     "subagentId", "subagent_id"):
+            if str(bag.get(skey) or "").strip():
+                return True
+        depth = _parse_non_neg_int(bag.get("nestingDepth") if "nestingDepth" in bag else bag.get("nesting_depth"))
+        if depth is not None and depth > 0:
+            return True
+        swarm_obj = bag.get("swarm")
+        if isinstance(swarm_obj, dict) and (swarm_obj.get("isWorker") is True or swarm_obj.get("is_worker") is True):
+            return True
+    root_id = str(
+        payload.get("rootConversationId")
+        or payload.get("root_conversation_id")
+        or e.get("ANTIGRAVITY_ROOT_CONVERSATION_ID")
+        or ""
+    ).strip()
+    conv_id = str(
+        payload.get("conversationId")
+        or payload.get("conversation_id")
+        or payload.get("sessionId")
+        or payload.get("session_id")
+        or e.get("ANTIGRAVITY_CONVERSATION_ID")
+        or ""
+    ).strip()
+    if root_id and conv_id and root_id != conv_id:
+        return True
+    return False
+
+
+def _idle_notice_minutes_from_text(text: Any) -> int | None:
+    if not isinstance(text, str):
+        return None
+    body = text.strip()
+    if body.startswith(IDLE_PREAMBLE):
+        body = body[len(IDLE_PREAMBLE):].strip()
+    if body.startswith("<SYSTEM_MESSAGE>") and body.endswith("</SYSTEM_MESSAGE>"):
+        body = body[len("<SYSTEM_MESSAGE>"):-len("</SYSTEM_MESSAGE>")].strip()
+    body = IDLE_MSG_HEADER_RE.sub("", body, count=1).strip()
+    m = IDLE_NOTICE_RE.match(body)
+    return int(m.group(1)) if m else None
+
+
+def _idle_wakeup_minutes_from_step(step: Any) -> int | None:
+    if not isinstance(step, dict):
+        return None
+    if step.get("type") != "SYSTEM_MESSAGE":
+        return None
+    src = step.get("source")
+    if src and src != "SYSTEM":
+        return None
+    text = step.get("content") if step.get("content") is not None else step.get("text")
+    return _idle_notice_minutes_from_text(text)
+
+
+def _step_explicit_index(step: Any) -> int | None:
+    if not isinstance(step, dict):
+        return None
+    for key in ("step_index", "stepIndex", "index"):
+        val = step.get(key)
+        if type(val) is int and val >= 0:
+            return val
+    return None
+
+
+def _extract_user_input_text(step: dict[str, Any]) -> str:
+    raw = step.get("user_input")
+    if raw is None:
+        raw = step.get("content")
+    if raw is None:
+        raw = step.get("text")
+    if isinstance(raw, str):
+        text = raw.strip()
+    elif isinstance(raw, dict):
+        text = str(raw.get("text") or raw.get("content") or "").strip()
+    elif isinstance(raw, list):
+        parts = []
+        for item in raw:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        text = "\n".join(parts).strip()
+    else:
+        return ""
+    m = USER_REQUEST_TAG_RE.search(text)
+    return m.group(1).strip() if m else text
+
+
+def _read_tail_steps_for_idle(compact_path: Path, max_bytes: int = IDLE_TAIL_WINDOW_BYTES) -> list[dict[str, Any]]:
+    try:
+        st_size = compact_path.stat().st_size
+    except OSError:
+        return []
+    if st_size <= 0:
+        return []
+    try:
+        with open(compact_path, "rb") as fb:
+            seek_pos = max(0, st_size - max_bytes)
+            fb.seek(seek_pos)
+            chunk = fb.read()
+    except OSError:
+        return []
+    lines = chunk.splitlines()
+    if seek_pos > 0 and lines:
+        lines = lines[1:]
+    out: list[dict[str, Any]] = []
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            obj = json.loads(raw.decode("utf-8", "replace"))
+            if isinstance(obj, dict):
+                out.append(obj)
+            else:
+                out.append({"type": "__MALFORMED__"})
+        except ValueError:
+            out.append({"type": "__MALFORMED__"})
+    return out
+
+
+def _inspect_trailing_steps_for_idle(steps: list[dict[str, Any]]) -> dict[str, Any]:
+    boundary = -1
+    for i in range(len(steps) - 1, -1, -1):
+        if steps[i].get("type") == "PLANNER_RESPONSE":
+            boundary = i
+            break
+    has_other_traffic = False
+    has_user_input = False
+    idle_minutes: int | None = None
+    prev_index = _step_explicit_index(steps[boundary]) if boundary >= 0 else None
+    for i in range(boundary + 1, len(steps)):
+        st = steps[i]
+        idx = _step_explicit_index(st)
+        mins = _idle_wakeup_minutes_from_step(st)
+        if prev_index is not None and idx is not None and idx != prev_index + 1:
+            has_other_traffic = True
+        prev_index = idx
+        if mins is None:
+            has_other_traffic = True
+            if st.get("type") == "USER_INPUT":
+                has_user_input = True
+        else:
+            idle_minutes = mins
+    known_start = boundary >= 0 or (bool(steps) and _step_explicit_index(steps[0]) == 0)
+    last_step_index = _step_explicit_index(steps[-1]) if steps else None
+    return {
+        "matched": known_start and idle_minutes is not None and not has_other_traffic,
+        "boundary": boundary,
+        "idle_minutes": idle_minutes,
+        "has_other_traffic": has_other_traffic,
+        "has_user_input": has_user_input,
+        "last_step_index": last_step_index,
+    }
+
+
+def _pending_idle_message_ids(directory: Path) -> list[str] | None:
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return None
+    ids: list[str] = []
+    for entry in entries:
+        if len(ids) >= IDLE_PENDING_MAX_FILES:
+            return None
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                return None
+            if not IDLE_UUID_FILE_RE.match(entry.name):
+                return None
+            if entry.stat(follow_symlinks=False).st_size != 0:
+                return None
+        except OSError:
+            return None
+        ids.append(entry.name)
+    ids.sort()
+    return ids
+
+
+def _inspect_pending_idle_messages(
+    compact_path: Path, conversation_id: str, planner_created_at: Any
+) -> tuple[str, int | None]:
+    """Return ('empty'|'idle'|'unknown', idle_minutes) for Antigravity 2.38+/2.39 undelivered queue."""
+    try:
+        resolved = compact_path.resolve()
+    except OSError:
+        return "unknown", None
+    logs_dir = resolved.parent
+    gen_dir = logs_dir.parent
+    conv_dir = gen_dir.parent
+    if (
+        resolved.name not in ("transcript.jsonl", "transcript_full.jsonl")
+        or logs_dir.name != "logs"
+        or gen_dir.name != ".system_generated"
+    ):
+        return "empty", None
+    if not conversation_id or conv_dir.name != conversation_id:
+        return "unknown", None
+
+    messages_dir = gen_dir / "messages"
+    pending_dir = messages_dir / "undelivered"
+    try:
+        for d in (messages_dir, pending_dir):
+            if not d.exists():
+                return "empty", None
+            if d.is_symlink() or not d.is_dir():
+                return "unknown", None
+        ids = _pending_idle_message_ids(pending_dir)
+        if ids is None:
+            return "unknown", None
+        if not ids:
+            return "empty", None
+        planner_ts = parse_iso_epoch(planner_created_at)
+        if planner_ts is None:
+            return "unknown", None
+        idle_minutes: int | None = None
+        for msg_id in ids:
+            msg_file = messages_dir / f"{msg_id}.json"
+            st = os.lstat(msg_file)
+            if msg_file.is_symlink() or not msg_file.is_file() or st.st_size <= 0 or st.st_size > IDLE_PENDING_MAX_BYTES:
+                return "unknown", None
+            msg = json.loads(msg_file.read_text(encoding="utf-8"))
+            if not isinstance(msg, dict):
+                return "unknown", None
+            msg_ts = parse_iso_epoch(msg.get("timestamp"))
+            if (
+                msg.get("id") != msg_id
+                or msg.get("recipient") != conversation_id
+                or msg.get("sender") != "system"
+                or msg_ts is None
+                or not (msg_ts > planner_ts)
+                or not isinstance(msg.get("content"), str)
+            ):
+                return "unknown", None
+            mins = _idle_notice_minutes_from_text(msg["content"])
+            if mins is None:
+                return "unknown", None
+            idle_minutes = mins
+        ids_after = _pending_idle_message_ids(pending_dir)
+        if ids_after != ids:
+            return "unknown", None
+        return "idle", idle_minutes
+    except (OSError, ValueError, TypeError):
+        return "unknown", None
+
+
+def _maybe_guard_idle_wakeup(
+    payload: dict[str, Any],
+    compact_path: Path,
+    full_path: Path,
+    state: dict[str, Any],
+    *,
+    env: dict[str, str] | None = None,
+    now_ts: float | None = None,
+    sleep_fn: Any = time.sleep,
+) -> tuple[str, dict[str, Any] | None]:
+    """Check whether this PreInvocation turn is a pure host idle wake-up.
+
+    Returns (action, updated_idle_guard_state) where action is 'allow', 'observe', or 'block'.
+    Strictly fail-open: any ambiguity, new user prompt, or non-idle traffic returns ('allow', None).
+    """
+    mode = _resolve_idle_guard_mode(env)
+    if mode == "off":
+        return "allow", None
+
+    inv_raw = payload.get("invocationNum") if "invocationNum" in payload else payload.get("invocation_num")
+    if _parse_non_neg_int(inv_raw) != 0:
+        return "allow", None
+
+    # Require explicit string lastUserInput (may be ""); missing/non-str fails open so new prompts are never clipped.
+    if "lastUserInput" in payload:
+        raw_last_user = payload.get("lastUserInput")
+    elif "last_user_input" in payload:
+        raw_last_user = payload.get("last_user_input")
+    else:
+        return "allow", None
+    if not isinstance(raw_last_user, str):
+        return "allow", None
+
+    if _is_subagent_payload(payload, env):
+        return "allow", None
+    if detect_subagent_transcript(full_path if full_path.is_file() else compact_path):
+        return "allow", None
+
+    conv_id = str(
+        payload.get("conversationId")
+        or payload.get("conversation_id")
+        or payload.get("sessionId")
+        or payload.get("session_id")
+        or ""
+    ).strip()
+    if not conv_id:
+        try:
+            res_p = compact_path.resolve()
+            if res_p.parent.name == "logs" and res_p.parent.parent.name == ".system_generated":
+                conv_id = res_p.parent.parent.parent.name
+        except OSError:
+            conv_id = ""
+    if not conv_id or conv_id == "default":
+        return "allow", None
+
+    init_raw = payload.get("initialNumSteps") if "initialNumSteps" in payload else payload.get("initial_num_steps")
+    initial_num_steps = _parse_non_neg_int(init_raw)
+
+    steps = _read_tail_steps_for_idle(compact_path)
+    if not steps:
+        return "allow", None
+
+    tail = _inspect_trailing_steps_for_idle(steps)
+    for delay in IDLE_FLUSH_RECHECK_DELAYS_SEC:
+        last_idx = tail["last_step_index"]
+        if tail["has_user_input"] or last_idx is None or initial_num_steps is None or not (initial_num_steps > last_idx + 1):
+            break
+        sleep_fn(delay)
+        steps = _read_tail_steps_for_idle(compact_path)
+        if not steps:
+            return "allow", None
+        tail = _inspect_trailing_steps_for_idle(steps)
+
+    incomplete = (
+        initial_num_steps is not None
+        and (tail["last_step_index"] is None or initial_num_steps > tail["last_step_index"] + 1)
+    )
+    matched_transcript = bool(tail["matched"]) and not incomplete
+
+    last_step = steps[-1]
+    last_idx = _step_explicit_index(last_step)
+    at_planner = (
+        last_step.get("type") == "PLANNER_RESPONSE"
+        and last_idx is not None
+        and initial_num_steps is not None
+        and initial_num_steps == last_idx + 1
+    )
+    if not matched_transcript and not at_planner:
+        return "allow", None
+
+    planner_step = last_step if at_planner else (steps[tail["boundary"]] if tail["boundary"] >= 0 else None)
+    pending_status, pending_mins = _inspect_pending_idle_messages(
+        compact_path, conv_id, planner_step.get("created_at") if isinstance(planner_step, dict) else None
+    )
+    if pending_status == "unknown":
+        return "allow", None
+    if not matched_transcript and pending_status != "idle":
+        return "allow", None
+
+    # Carry-over user prompt guard: a new or non-matching user prompt always wins.
+    raw_input = raw_last_user.strip()
+    if raw_input:
+        prior_user: dict[str, Any] | None = None
+        for st in reversed(steps):
+            if st.get("type") == "USER_INPUT":
+                prior_user = st
+                break
+        prior_text = _extract_user_input_text(prior_user) if prior_user is not None else ""
+        if not prior_text or prior_text != raw_input:
+            return "allow", None
+
+    idle_minutes = tail["idle_minutes"] if tail["idle_minutes"] is not None else pending_mins
+    now = time.time() if now_ts is None else float(now_ts)
+    cooldown_sec = _resolve_idle_cooldown_sec(env)
+
+    prev_ig = state.get("idle_guard") if isinstance(state.get("idle_guard"), dict) else {}
+    ig: dict[str, Any] = {
+        "blocked_count": prev_ig.get("blocked_count", 0) if type(prev_ig.get("blocked_count")) is int else 0,
+        "observed_count": prev_ig.get("observed_count", 0) if type(prev_ig.get("observed_count")) is int else 0,
+        "cooldown_bypass_count": prev_ig.get("cooldown_bypass_count", 0) if type(prev_ig.get("cooldown_bypass_count")) is int else 0,
+        "last_block_ts": prev_ig.get("last_block_ts", 0.0) if isinstance(prev_ig.get("last_block_ts"), (int, float)) else 0.0,
+    }
+    if idle_minutes is not None:
+        ig["last_idle_minutes"] = idle_minutes
+
+    if mode == "observe":
+        ig["observed_count"] += 1
+        return "observe", ig
+
+    last_block_ts = float(ig["last_block_ts"])
+    if last_block_ts > 0 and 0 <= (now - last_block_ts) < cooldown_sec:
+        ig["cooldown_bypass_count"] += 1
+        return "allow", ig
+
+    ig["blocked_count"] += 1
+    ig["last_block_ts"] = round(now, 3)
+    return "block", ig
 
 
 def run_hook() -> None:
@@ -4109,8 +4570,25 @@ def run_hook() -> None:
     cached_ancestors = state.get("fork_ancestors")
     sealed_cache = state.get("sealed_cache")
     pending_checkpoint = state.get("pending_checkpoint")
+    idle_guard_state = state.get("idle_guard")
 
     prev_prefix_sha = state.get("checked_prefix_sha256", "")
+
+    # Fast-path idle wake-up guard (only inspects on invocationNum == 0 with explicit lastUserInput).
+    idle_action, updated_ig = _maybe_guard_idle_wakeup(payload, compact_path, full_path, state)
+    if updated_ig is not None:
+        idle_guard_state = updated_ig
+        if idle_action == "block":
+            save_state(
+                state_path, prev_cp, prev_offset, cached_ancestors, prev_tokens,
+                nudge_epoch, sealed_cache,
+                checked_prefix_sha256=prev_prefix_sha,
+                pending_checkpoint=pending_checkpoint,
+                idle_guard=idle_guard_state,
+            )
+            print(json.dumps({"terminationBehavior": "terminate"}))
+            return
+
     latest_cp, max_step, new_offset, latest_tokens, saw_nudge, scanned_prefix_sha = scan_compact_tail(
         compact_path, prev_offset, prev_cp, prev_tokens, prev_prefix_sha, return_prefix_sha=True,
     )
@@ -4120,7 +4598,7 @@ def run_hook() -> None:
 
     def commit(ancestors: list[dict[str, Any]] | None, cache: dict[str, Any] | None) -> None:
         save_state(state_path, latest_cp, new_offset, ancestors, latest_tokens, nudge_epoch, cache,
-                   checked_prefix_sha256=scanned_prefix_sha)
+                   checked_prefix_sha256=scanned_prefix_sha, idle_guard=idle_guard_state)
 
     if latest_cp is None or latest_cp == prev_cp:
         nudge_enabled = os.environ.get("AGY_RECALL_NUDGE", os.environ.get("AGY_REHYDRATE_NUDGE", "1")).strip() != "0"
@@ -4158,7 +4636,8 @@ def run_hook() -> None:
         if fresh and pending_checkpoint != latest_cp:
             save_state(state_path, prev_cp, prev_offset, cached_ancestors, prev_tokens,
                        state.get("last_nudge_epoch"), sealed_cache,
-                       checked_prefix_sha256=prev_prefix_sha, pending_checkpoint=latest_cp)
+                       checked_prefix_sha256=prev_prefix_sha, pending_checkpoint=latest_cp,
+                       idle_guard=idle_guard_state)
         print("{}")
         return
 

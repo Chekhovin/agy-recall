@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="./assets/readme/hero.png" width="100%" alt="agy-recall v4.1: Automatic archive snapshots, focused context recovery, and book-style history lookup for Antigravity">
+  <img src="./assets/readme/hero.png" width="100%" alt="agy-recall v4.2: Automatic archive snapshots, focused context recovery, idle wake-up guard, and book-style history lookup for Antigravity">
 </p>
 
 <p align="center">
@@ -19,12 +19,12 @@
 
 Out of the box, Antigravity's compaction keeps only the ~10 latest prompts and a rough summary—dropping edited line numbers, command exit codes, confirmed answers, subagent findings, session `task.md` checklists, and context from before a `/fork`. Dumping every old file back in full is no better: stale docs quickly eat up the fresh window.
 
-| What Matters | Native `/compact` / Auto-Compaction | With `agy-recall` (`v4.1.4`) |
+| What Matters | Native `/compact` / Auto-Compaction | With `agy-recall` (`v4.2.0`) |
 | :--- | :--- | :--- |
 | **What survives `/compact`** | High-level summary only; edited line ranges, decisions, and background task results vanish | The local snapshot stores structured state, the original transcript retains step-level history, and live disk files supply workspace and skill bodies |
 | **Long docs & older edits** | Previously read line ranges are forgotten, triggering repeat full-file reads | Recent edits keep exact line numbers and the latest active skill stays inline; read-only docs, skills unused for `> 80` steps, and edits older than `80` steps fold into a **compact index & read/unread line map** |
 | **Looking up older details** | Folded steps and multi-kilobyte stacktraces cannot be retrieved intact | Flip back like a book: `--list` for the table of contents, `--select` for sections, `--expand` for step ranges, `--step` to page through giant logs intact, and `--search` for errors |
-| **Everyday speed & overhead** | Zero extra cost | Verifies the compact log prefix and parses appended records when it matches. Requires no daemon or extra tool definitions |
+| **Idle wake-ups & everyday overhead** | Host idle notices can wake long sessions and re-read full history unnecessarily | Blocks pure host idle wake-ups in-process (strictly allowing new prompts and task completions), while normal turns only verify the prefix hash with no daemon or extra tool definitions |
 
 ## 30-Second Install & Quick Start
 
@@ -80,6 +80,7 @@ Once installed, `agy-recall` works quietly across every workspace with zero setu
   - `balanced`: Keeps more recent small files and recent small skills inline, folding only large (`> 400` lines / `> 12 KB`) or long-untouched items into the index;
   - `full`: Classic full-inline mode, ready as a one-variable fallback anytime.
 - **One gentle heads-up before the window fills**: Nudges main sessions at most once per cycle past ~88% capacity (`450,000` tokens by default; automatically muted inside subagents). Set `AGY_RECALL_NUDGE=0` to disable or `AGY_RECALL_HIGH_WATER=460000` to adjust.
+- **In-process host idle wake-up guard (new in `v4.2.0`)**: When the host emits a pure idle notice (`The conversation has been idle for Xm...`) while waiting on long commands or subagents, `agy-recall` checks both the trailing `transcript.jsonl` steps and the Antigravity `2.38+` `.system_generated/messages/undelivered/` queue on primary `invocationNum == 0` turns. When no new user input or task completion message is present, it short-circuits with `{"terminationBehavior":"terminate"}` (with a 300s spin-cooldown and strict fail-open fallback). Configure via `AGY_RECALL_IDLE_GUARD=block|observe|off` (default `block`) and `AGY_RECALL_IDLE_COOLDOWN_SEC=300`.
 
 ### 3. Look Up Earlier History Like a Book
 
@@ -125,16 +126,16 @@ Measured end-to-end on a real multi-agent coding session (861 steps total, `2.33
 | **Looking up old details later** | Nearly 200 steps after compaction, one `--search` call pinpointed pre-compaction env definitions from `step=581/584` | **Instant recall across compaction boundaries** |
 | **Stability & prompt cache** | Fired once with 0 duplicate triggers or errors across 77 later turns; **`96.22%`** cache hit rate over 77 post-recovery turns (**`96.01%`** across all 78 turns, peaking at **`99.19%`** across 46 straight turns) | **Fires once cleanly without thrashing cache** |
 
-### Reproducible Local Benchmark (v4.1.4)
+### Reproducible Local Benchmark (v4.2.0)
 
 `benchmarks/replay_bench.py` runs four synthetic scenarios in isolated temporary directories. The table reports median build times from five runs on Python 3.14.6 / Windows.
 
 | Scenario | `full` | `balanced` | `progressive` (default) | `progressive` vs `full` | `progressive` Build (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **1. Heavy coding + 4,600-line manual + old skill** | 46,086 B (2p) | 34,486 B (1p) | **14,474 B (1p)** | **−68.6%** | 8.1 ms |
-| **2. Short session (tiny files kept directly inline)** | 2,844 B (1p) | 2,848 B (1p) | **2,851 B (1p)** | +0.2% | 1.6 ms |
-| **3. Subagent auditing `node_modules`** | 5,588 B (1p) | 5,592 B (1p) | **2,900 B (1p)** | **−48.1%** | 1.5 ms |
-| **4. 28 KB stacktrace + lossless paged lookup** | 4,868 B (1p) | 4,872 B (1p) | **4,875 B (1p)** | +0.1% | 1.6 ms |
+| **1. Heavy coding + 4,600-line manual + old skill** | 46,086 B (2p) | 34,486 B (1p) | **14,474 B (1p)** | **−68.6%** | 7.1 ms |
+| **2. Short session (tiny files kept directly inline)** | 2,844 B (1p) | 2,848 B (1p) | **2,851 B (1p)** | +0.2% | 1.5 ms |
+| **3. Subagent auditing `node_modules`** | 5,588 B (1p) | 5,592 B (1p) | **2,900 B (1p)** | **−48.1%** | 1.6 ms |
+| **4. 28 KB stacktrace + lossless paged lookup** | 4,868 B (1p) | 4,872 B (1p) | **4,875 B (1p)** | +0.1% | 1.3 ms |
 
 - In Scenario 4, `--step` reconstructed the complete **28,838 B** error step across **3 pages** and verified both the bytes and the SHA-256 digest against the fixture.
 - Each run starts without a snapshot, and build time includes writing it for every profile. The byte counts measure the UTF-8 text injected into the host. Follow-up lookups and model calls add their own time and token cost. Scenario 2 keeps tiny files inline. In Scenarios 1 and 3, the default `progressive` profile delivers the handoff in one part.
@@ -154,6 +155,7 @@ python -X utf8 benchmarks/replay_bench.py --iterations 5
 - Snapshot-first storage, book-style lookup (`--list` / `--select` / `--step`), keeping tiny files inline when indexing wouldn't save space, and reporting small-session counterexamples draw from **[LoopX Context Delivery ("Agent 读上下文，也需要一套“查书”的方法")](https://loopx-project.github.io/loopx/blog/zh/context-delivery/)**.
 - Handoff instructions that prevent redoing finished work draw from OpenAI Codex CLI's `Compaction / Handoff Prompt`.
 - Phase-grouped history outlines, high-water nudges, and step-range expansion draw from **[cortexkit/magic-context](https://github.com/cortexkit/magic-context)**.
+- In-process host idle wake-up guard (dual-source verification over trailing transcript steps and `messages/undelivered`, spin cooldown, and `terminationBehavior: "terminate"`) was inspired by **[zou172866/Antigravity-agy-dart](https://github.com/zou172866/Antigravity-agy-dart)** (MIT License) and implemented independently in zero-dependency Python stdlib.
 
 ## Contributing & License
 

@@ -2,6 +2,17 @@
 
 All notable changes to **agy-recall** are documented in this file.
 
+## [4.2.0] - 2026-12-11
+
+### Added
+- **In-Process Host Idle Wake-Up Guard (`PreInvocation`, 0 extra hook process, 0 cold-start tokens)**:
+  - Detects pure host idle wake-up notices (`[Notice] The conversation has been idle for Xm with background tasks or subagents still running...`) on `invocationNum == 0` turns in primary sessions and short-circuits them with `{"terminationBehavior": "terminate"}` to avoid wasting full-context reads while background commands or subagents wait.
+  - Dual-source verification across both the trailing `transcript.jsonl` window (with `40ms` / `80ms` flush-gap rechecks) and the Antigravity `2.38+` `.system_generated/messages/undelivered/` queue (with double-snapshot TOCTOU validation).
+  - Strictly fail-open: new user prompts (`lastUserInput` mismatch or missing), mixed traffic (background task completion or subagent messages), subagent/Swarm sessions, non-zero `invocationNum`, malformed/gapped steps, and incomplete flushes always pass through untouched.
+  - Built-in spin-cooldown protection (`300s` default) and persistent `idle_guard` counters in `recall_state.json` without overwriting existing compaction cursors (`last_rehydrated_checkpoint`, `checked_offset`, `sealed_cache`).
+  - Configurable via `AGY_RECALL_IDLE_GUARD=block|observe|off` (default `block`) and `AGY_RECALL_IDLE_COOLDOWN_SEC=60..1800` (default `300`).
+- **Expanded Regression Suite (26 checks)**: Added `test_idle_wakeup_guard_blocking_queue_and_fail_open` covering transcript-tail blocking, `messages/undelivered` queue blocking, cooldown bypass, carry-over vs new user prompt precedence, mixed task-completion pass-through, subagent exemption, `observe`/`off` modes, and compaction-state preservation.
+
 ## [4.1.4] - 2026-12-03
 
 ### Fixed

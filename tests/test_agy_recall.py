@@ -1554,6 +1554,122 @@ def test_v412_review_hardening_regressions() -> None:
         assert ar.close_unbalanced_fences(dialogue) == dialogue
 
 
+def test_idle_wakeup_guard_blocking_queue_and_fail_open() -> None:
+    idle_msg_text = (
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
+        "It is provided by the system as important information to pay attention to.\n\n"
+        "<SYSTEM_MESSAGE>\n"
+        "[Message] timestamp=2026-12-11T09:15:00Z sender=system priority=MESSAGE_PRIORITY_NORMAL "
+        "content=[Notice] The conversation has been idle for 15m with background tasks or subagents still running. "
+        "You can check their status or stop anything that is stuck or no longer needed.\n"
+        "</SYSTEM_MESSAGE>"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        compact, full, base_payload = transcript_pair(root)
+        cid = base_payload["conversationId"]
+        state_path = compact.parent / "recall_state.json"
+
+        # Seed pre-existing recall_state.json to verify idle guard preserves compaction cursor.
+        ar.save_state(state_path, cp=12, offset=100, ctx_tokens=50_000, checked_prefix_sha256="abc123")
+
+        # 1. Transcript-tail idle notice with carry-over prompt -> blocks & preserves state.
+        rows = [
+            step(0, "USER_INPUT", "<USER_REQUEST>\nRun long build\n</USER_REQUEST>", created_at="2026-12-11T09:00:00Z"),
+            step(1, "PLANNER_RESPONSE", "Started background build.", created_at="2026-12-11T09:00:05Z"),
+            step(2, "SYSTEM_MESSAGE", idle_msg_text, source="SYSTEM", created_at="2026-12-11T09:15:00Z"),
+        ]
+        write_jsonl(compact, rows)
+        write_jsonl(full, rows)
+
+        p_idle = {**base_payload, "invocationNum": 0, "initialNumSteps": 3, "lastUserInput": "Run long build"}
+        out1 = run_hook_subproc(p_idle)
+        assert out1 == {"terminationBehavior": "terminate"}, f"expected terminate, got {out1}"
+        st1 = json.loads(state_path.read_text(encoding="utf-8"))
+        assert st1["last_rehydrated_checkpoint"] == 12
+        assert st1["checked_offset"] == 100
+        assert st1["idle_guard"]["blocked_count"] == 1
+        assert st1["idle_guard"]["last_idle_minutes"] == 15
+
+        # 2. Spin-cooldown bypass within cooldown window -> allows and counts bypass.
+        out2 = run_hook_subproc(p_idle, env_extra={"AGY_RECALL_IDLE_COOLDOWN_SEC": "300"})
+        assert out2 == {}, f"expected cooldown bypass allow, got {out2}"
+        st2 = json.loads(state_path.read_text(encoding="utf-8"))
+        assert st2["idle_guard"]["cooldown_bypass_count"] == 1
+
+        # 3. Reset last_block_ts in the past -> verify new user prompt ALWAYS wins over idle notice.
+        st2["idle_guard"]["last_block_ts"] = 1.0
+        state_path.write_text(json.dumps(st2), encoding="utf-8")
+        out_new_user = run_hook_subproc({**p_idle, "lastUserInput": "Check status now"})
+        assert out_new_user == {}, f"new user prompt must never be blocked, got {out_new_user}"
+
+        # 4. Non-zero invocationNum, missing lastUserInput, subagent flag, and off/observe modes.
+        assert run_hook_subproc({**p_idle, "invocationNum": 1}) == {}
+        p_no_input = {k: v for k, v in p_idle.items() if k != "lastUserInput"}
+        assert run_hook_subproc(p_no_input) == {}
+        assert run_hook_subproc({**p_idle, "isSubagent": True}) == {}
+        assert run_hook_subproc(p_idle, env_extra={"AGY_RECALL_IDLE_GUARD": "off"}) == {}
+        out_obs = run_hook_subproc(p_idle, env_extra={"AGY_RECALL_IDLE_GUARD": "observe"})
+        assert out_obs == {}
+        st_obs = json.loads(state_path.read_text(encoding="utf-8"))
+        assert st_obs["idle_guard"]["observed_count"] == 1
+
+        # 5. Mixed traffic (background task finished alongside idle notice) -> fail-open allow.
+        mixed_rows = rows + [
+            step(3, "SYSTEM_MESSAGE", "[Message] timestamp=2026-12-11T09:15:01Z sender=task-1 content=Task finished",
+                 source="SYSTEM", created_at="2026-12-11T09:15:01Z"),
+        ]
+        write_jsonl(compact, mixed_rows)
+        assert run_hook_subproc({**base_payload, "invocationNum": 0, "initialNumSteps": 4, "lastUserInput": ""}) == {}
+
+        # 6. Antigravity 2.38+/2.39 undelivered queue: transcript sits at PLANNER_RESPONSE, queue has pure idle notice.
+        planner_rows = [
+            step(0, "USER_INPUT", "Monitor task", created_at="2026-12-11T09:00:00Z"),
+            step(1, "PLANNER_RESPONSE", "Waiting for background task.", created_at="2026-12-11T09:00:10Z"),
+        ]
+        write_jsonl(compact, planner_rows)
+        write_jsonl(full, planner_rows)
+        msg_dir = compact.parent.parent / "messages"
+        undel_dir = msg_dir / "undelivered"
+        undel_dir.mkdir(parents=True, exist_ok=True)
+        idle_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        (undel_dir / idle_uuid).write_bytes(b"")
+        (msg_dir / f"{idle_uuid}.json").write_text(json.dumps({
+            "id": idle_uuid,
+            "recipient": cid,
+            "sender": "system",
+            "timestamp": "2026-12-11T09:15:00Z",
+            "content": "[Notice] The conversation has been idle for 15m with background tasks or subagents still running.",
+        }), encoding="utf-8")
+        # Clear cooldown first
+        st_q = json.loads(state_path.read_text(encoding="utf-8"))
+        st_q["idle_guard"]["last_block_ts"] = 1.0
+        state_path.write_text(json.dumps(st_q), encoding="utf-8")
+
+        p_queue = {**base_payload, "invocationNum": 0, "initialNumSteps": 2, "lastUserInput": ""}
+        out_q = run_hook_subproc(p_queue)
+        assert out_q == {"terminationBehavior": "terminate"}, f"expected undelivered queue terminate, got {out_q}"
+
+        # 7. Adding a real task completion message to undelivered queue -> must NOT block.
+        task_uuid = "11111111-2222-3333-4444-555555555555"
+        (undel_dir / task_uuid).write_bytes(b"")
+        (msg_dir / f"{task_uuid}.json").write_text(json.dumps({
+            "id": task_uuid,
+            "recipient": cid,
+            "sender": f"{cid}/task-31",
+            "timestamp": "2026-12-11T09:15:02Z",
+            "content": "Task finished with result: OK",
+        }), encoding="utf-8")
+        st_q2 = json.loads(state_path.read_text(encoding="utf-8"))
+        st_q2["idle_guard"]["last_block_ts"] = 1.0
+        state_path.write_text(json.dumps(st_q2), encoding="utf-8")
+        assert run_hook_subproc(p_queue) == {}, "queue containing task completion must never be blocked"
+
+        # 8. Incomplete flush gap (initialNumSteps > last_step_index + 1) -> fail-open allow.
+        (undel_dir / task_uuid).unlink()
+        assert run_hook_subproc({**base_payload, "invocationNum": 0, "initialNumSteps": 3, "lastUserInput": ""}) == {}
+
+
 if __name__ == "__main__":
     test_utf8_and_anchor_first_packing()
     test_safe_markdown_fence_no_breakout()
@@ -1580,4 +1696,5 @@ if __name__ == "__main__":
     test_v41_bg_task_closure_stale_skill_wait_filler_and_headings()
     test_v411_active_skill_exemption_and_three_mod_files()
     test_v412_review_hardening_regressions()
-    print("OK: all agy-recall v4.1.4 functional & regression tests passed (25 checks).")
+    test_idle_wakeup_guard_blocking_queue_and_fail_open()
+    print("OK: all agy-recall v4.2.0 functional & regression tests passed (26 checks).")
