@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agy-recall — Antigravity PreInvocation hook + on-demand archive recall CLI (v4.2.2).
+"""agy-recall — Antigravity PreInvocation hook + on-demand archive recall CLI (v4.2.3).
 
 Lossless post-compaction state rehydration, cross-/fork lineage resolution, immutable
 checkpoint captures, LoopX-inspired progressive opening + unread file coverage maps,
@@ -217,8 +217,9 @@ USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n", re.S)
 ALWAYS_ON_RE = re.compile(r"^\s*trigger\s*:\s*always_on\s*$", re.M)
 SKILL_NAME_RE = re.compile(r"^\s*name\s*:\s*([^\r\n#]+)", re.M)
-TOOL_TS_HEADER_RE = re.compile(
-    r"\A(?:Created At:[^\r\n]*\r?\n)?(?:Completed At:[^\r\n]*\r?\n)?"
+TOOL_TS_HEADER_RE = re.compile(r"\A(?:Created At:[^\r\n]*\r?\n)?(?:Completed At:[^\r\n]*\r?\n)?")
+COMMAND_HEADER_RE = re.compile(
+    TOOL_TS_HEADER_RE.pattern +
     r"(?:Command exited with code (-?\d+)\.[ \t]*(?:(?:\r?\n)+|\Z))?"
     r"(?:Command output:[ \t]*(?:\r?\n|\Z))?"
 )
@@ -632,9 +633,9 @@ def parse_outer_system_message(scontent: str) -> tuple[str, str] | None:
     return (match.group(1), match.group(2)) if match else None
 
 
-def _tool_status(content: str, status: str) -> str:
+def _tool_status(content: str, status: str, *, command: bool = True) -> str:
     """Only trust an exit code in the leading command envelope, never the output."""
-    header = TOOL_TS_HEADER_RE.match(content)
+    header = COMMAND_HEADER_RE.match(content) if command else None
     if header and header.group(1) not in (None, "0"):
         return "ERROR"
     return status
@@ -1220,12 +1221,17 @@ def detect_subagent_transcript(jsonl_path: Path) -> bool:
     """Fallback for hosts without role metadata. Bound I/O, not the number of startup notices."""
     try:
         saw_sys_or_ephem = False
+        saw_response = False
         remaining = 128 * 1024
         with open(jsonl_path, "rb") as f:
-            while remaining:
+            while True:
                 raw = f.readline(remaining + 1)
-                if not raw or len(raw) > remaining:
-                    break
+                if not raw:
+                    return saw_sys_or_ephem
+                if len(raw) > remaining:
+                    # A clipped record can be the first (very long) user prompt.
+                    # Startup notices alone are not evidence of a worker here.
+                    return saw_sys_or_ephem and saw_response
                 remaining -= len(raw)
                 if not raw.strip():
                     continue
@@ -1235,7 +1241,8 @@ def detect_subagent_transcript(jsonl_path: Path) -> bool:
                     return False
                 if stype in ("SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE"):
                     saw_sys_or_ephem = True
-        return saw_sys_or_ephem
+                elif stype == "PLANNER_RESPONSE":
+                    saw_response = True
     except (OSError, json.JSONDecodeError):
         return False
 
@@ -1630,40 +1637,30 @@ def scan_compact_tail(
             bytes_read += len(raw_line)
             if not raw_line.strip():
                 continue
-            need_parse = (
-                b'"CHECKPOINT"' in raw_line
-                or b'"input_tokens"' in raw_line
-                or b"AGY-RECALL HIGH-WATER NUDGE" in raw_line
-                or b"PRE-COMPACT HIGH-WATER NUDGE" in raw_line
-            )
-            if need_parse:
-                try:
-                    obj = json.loads(raw_line.decode("utf-8", "replace"))
-                    if not isinstance(obj, dict):
-                        continue
-                    sidx = obj.get("step_index", -1)
-                    if type(sidx) is not int or sidx < 0:
-                        continue
-                    max_step = max(max_step, sidx)
-                    stype = obj.get("type")
-                    if stype == "CHECKPOINT":
-                        latest_cp = sidx
-                        latest_tokens = 0
-                        has_nudge = False
-                    elif stype == "PLANNER_RESPONSE" and "input_tokens" in obj:
-                        it = int(obj.get("input_tokens") or 0)
-                        ct = int(obj.get("cache_read_tokens") or 0)
-                        ot = int(obj.get("output_tokens") or 0)
-                        if it + ct + ot > 0:
-                            latest_tokens = it + ct + ot
-                    elif stype == "SYSTEM_MESSAGE" and is_nudge_system_msg(str(obj.get("content") or "")):
-                        has_nudge = True
-                except (json.JSONDecodeError, ValueError, TypeError):
-                    pass
-            else:
-                m = re.search(rb'"step_index"\s*:\s*(\d+)', raw_line[:128])
-                if m:
-                    max_step = max(max_step, int(m.group(1)))
+            # Only the top-level index counts, even after a long body or nested metadata.
+            try:
+                obj = json.loads(raw_line.decode("utf-8", "replace"))
+                if not isinstance(obj, dict):
+                    continue
+                sidx = obj.get("step_index", -1)
+                if type(sidx) is not int or sidx < 0:
+                    continue
+                max_step = max(max_step, sidx)
+                stype = obj.get("type")
+                if stype == "CHECKPOINT":
+                    latest_cp = sidx
+                    latest_tokens = 0
+                    has_nudge = False
+                elif stype == "PLANNER_RESPONSE" and "input_tokens" in obj:
+                    it = int(obj.get("input_tokens") or 0)
+                    ct = int(obj.get("cache_read_tokens") or 0)
+                    ot = int(obj.get("output_tokens") or 0)
+                    if it + ct + ot > 0:
+                        latest_tokens = it + ct + ot
+                elif stype == "SYSTEM_MESSAGE" and is_nudge_system_msg(str(obj.get("content") or "")):
+                    has_nudge = True
+            except (json.JSONDecodeError, ValueError, TypeError):
+                pass
         scanned_sha = hasher.hexdigest() if bytes_read > 0 else ""
 
     out5 = (latest_cp, max_step, bytes_read, latest_tokens, has_nudge)
@@ -1891,16 +1888,19 @@ def _record_read(touch: FileTouch, start: int | None, end: int | None, content: 
         reported_total = len(lines)
         # In raw output, leading blank lines can belong to the file.
         # The trimmed view is only for recognizing host headers and errors.
-        if not READ_NUMBERED_LINE_RE.match(body[0].lstrip()):
-            original = content.splitlines()
-            prefix = original[:len(original) - len(body)]
-            header_end = max((i + 1 for i, line in enumerate(prefix) if line.strip()), default=0)
-            body = original[header_end:]
+        original = content.splitlines()
+        prefix = original[:len(original) - len(body)]
+        header_end = max((i + 1 for i, line in enumerate(prefix) if line.strip()), default=0)
+        plain = original[header_end:]
+        if not READ_NUMBERED_LINE_RE.match(body[0].lstrip()) or plain == lines[first - 1:first - 1 + len(plain)]:
+            body = plain
 
     # A live file may have changed *before* the first replay. Never use its
     # current length to fill in content absent from the historical response.
     if body:
-        if READ_NUMBERED_LINE_RE.match(body[0].lstrip()):
+        # A literal heading such as "2026:" is not necessarily a host line
+        # number. Prefer an exact body match at the requested position.
+        if READ_NUMBERED_LINE_RE.match(body[0].lstrip()) and body != lines[first - 1:first - 1 + len(body)]:
             numbered = [re.fullmatch(r"\s*(\d+):(?:[ \t](.*))?", line) for line in body]
             if not all(numbered):
                 return
@@ -1939,14 +1939,7 @@ def _generic_tool_index(obj: dict[str, Any], pending: deque[tuple[int, str]]) ->
                 pending.remove(item)
                 return item[0]
         return None
-    # If a named call is outstanding, an anonymous reply could belong to
-    # either kind of call. Do not let a later reply shift into its slot.
-    if any(name for _, name in pending):
-        named = [item for item in pending if item[1]]
-        pending.clear()
-        pending.extend(named)
-        return None
-    return pending.popleft()[0]
+    return None if any(name for _, name in pending) else pending.popleft()[0]
 
 
 def _tool_result_slots(tool_calls: list[dict[str, Any]]) -> deque[tuple[int, str]]:
@@ -1955,32 +1948,63 @@ def _tool_result_slots(tool_calls: list[dict[str, Any]]) -> deque[tuple[int, str
 
 
 class _PendingTools:
-    """Only named calls survive turn boundaries. Never match across fork segments."""
+    """Track unmatched calls within one fork segment, including earlier turns."""
 
     def __init__(self) -> None:
-        self.step = -1
-        self.calls: list[dict[str, Any]] = []
+        self.calls: dict[int, tuple[int, dict[str, Any]]] = {}
         self.slots: deque[tuple[int, str]] = deque()
-        self.late: dict[str, tuple[int, dict[str, Any]]] = {}
+        self.next_slot = 0
+        self.unassigned = 0
+        self.collisions: set[str] = set()
 
     def start(self, step: int, calls: list[dict[str, Any]]) -> None:
-        for i, ident in self.slots:
-            if ident:
-                self.late[ident] = (self.step, self.calls[i])
-        self.step, self.calls = step, calls
-        self.slots = _tool_result_slots(calls)
+        # An anonymous slot is positional only within its own batch. Once
+        # ambiguous receipts arrive, preserve the count until they drain.
+        if not self.unassigned:
+            for slot, ident in self.slots:
+                if not ident:
+                    del self.calls[slot]
+            self.slots = deque(pair for pair in self.slots if pair[1])
+        names = {ident for _, ident in self.slots if ident}
+        for i, ident in _tool_result_slots(calls):
+            if ident and ident in names:
+                self.collisions.add(ident)
+            names.add(ident)
+            self.calls[self.next_slot] = (step, calls[i])
+            self.slots.append((self.next_slot, ident))
+            self.next_slot += 1
 
     def take(self, obj: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
-        ident = obj.get("tool_call_id") or obj.get("toolCallId")
-        if ident and str(ident) in self.late:
-            return self.late.pop(str(ident))
-        idx = _generic_tool_index(obj, self.slots)
-        return (self.step, self.calls[idx]) if idx is not None else None
+        if not self.slots:
+            return None
+        ident = str(obj.get("tool_call_id") or obj.get("toolCallId") or "")
+        idx = None if self.unassigned and not ident else _generic_tool_index(obj, self.slots)
+        match = None
+        if idx is not None:
+            match = self.calls.pop(idx)
+            if ident in self.collisions:
+                # Neither the oldest nor newest owner of a reused ID is safe.
+                match = None
+                if not any(name == ident for _, name in self.slots):
+                    self.collisions.remove(ident)
+        elif not ident:
+            self.unassigned += 1
+        if self.unassigned and self.unassigned == len(self.slots):
+            # All remaining calls received results but their pairing is
+            # unknowable. Do not let them taint subsequent clean batches.
+            self.slots.clear()
+            self.calls.clear()
+            self.collisions.clear()
+            self.unassigned = 0
+        return match
 
     def requires_replay(self) -> bool:
         relevant = {"ask_question", "edit_file", "write_file", "read_file", "send_message"}
-        return (any(self.calls[i].get("name") in relevant for i, _ in self.slots)
-                or any(call.get("name") in relevant for _, call in self.late.values()))
+        # Even an outstanding named command can make the next anonymous
+        # question or write ambiguous across a checkpoint.
+        return bool(self.unassigned) or any(
+            ident or self.calls[i][1].get("name") in relevant for i, ident in self.slots
+        )
 
 
 def _record_confirmed_result(
@@ -2002,7 +2026,7 @@ def _record_confirmed_result(
     if name == "ask_question":
         questions = [norm_ws_text(str(q["question"])) for q in args.get("questions") or []
                      if isinstance(q, dict) and q.get("question")]
-        answer, _ = _clean_tool_output(content, 800)
+        answer, _ = _clean_tool_output(content, 800, command=False)
         if questions and answer:
             decisions.append({"call_step": call_step, "res_step": res_step,
                               "question": " | ".join(questions)[:240], "answer": answer})
@@ -2030,23 +2054,81 @@ def _record_confirmed_result(
     return path
 
 
-def _clean_tool_output(raw: str, max_bytes: int) -> tuple[str, str]:
-    exit_code = ""
-    m = TOOL_TS_HEADER_RE.match(raw or "")
-    if m and m.group(1) is not None:
-        exit_code = m.group(1)
-    cleaned = TOOL_TS_HEADER_RE.sub("", raw or "").strip()
+def _observe_tool_step(results: _PendingTools, obj: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+    """Track receipts even outside the requested archive range or search filter."""
+    kind = obj.get("type")
+    if kind == "USER_INPUT":
+        results.start(obj["step_index"], [])
+    elif kind == "PLANNER_RESPONSE" and obj.get("tool_calls"):
+        results.start(obj["step_index"], obj["tool_calls"])
+    elif kind == "GENERIC" and (obj.get("status") != "RUNNING" or BG_TASK_ID_RE.search(str(obj.get("content") or ""))):
+        return results.take(obj)
+    return None
+
+
+def _uses_command_header(matched: tuple[int, dict[str, Any]] | None) -> bool:
+    # Legacy transcripts can contain bare command results with no corresponding call.
+    return not matched or matched[1].get("name") in (None, "", "run_command")
+
+
+def _clean_tool_output(raw: str, max_bytes: int, *, command: bool = True) -> tuple[str, str]:
+    m = (COMMAND_HEADER_RE if command else TOOL_TS_HEADER_RE).match(raw or "")
+    exit_code = m.group(1) if command and m and m.group(1) is not None else ""
+    cleaned = (raw or "")[m.end() if m else 0:].strip()
     if not cleaned:
         return "", exit_code
     return clip_utf8_head_tail(cleaned, max_bytes, head_ratio=0.35, marker="... [tool output middle omitted] ..."), exit_code
 
 
-def _make_tool_arc(call: int, result: int, sig: str, status: str, raw: str, task_id: str = "") -> dict[str, Any]:
-    output, exit_code = _clean_tool_output(raw, 8_000)
+def _make_tool_arc(call: int, result: int, sig: str, status: str, raw: str, task_id: str = "",
+                   *, command: bool = True) -> dict[str, Any]:
+    output, exit_code = _clean_tool_output(raw, 8_000, command=command)
     return {
         "call_step": call, "res_step": result, "sig": sig, "status": status,
         "exit_code": exit_code, "output": output, "task_id": task_id,
     }
+
+
+def _record_tool_arc(
+    call: int, step: int, sig: str, status: str, content: str, command: bool,
+    running: dict[str, dict[str, Any]], closed: list[dict[str, Any]], *, include_result: bool,
+) -> None:
+    if status == "RUNNING":
+        match = BG_TASK_ID_RE.search(content)
+        if match:
+            tid = match.group(1)
+            running[tid] = _make_tool_arc(call, step, sig, status, content, tid, command=command)
+    elif include_result:
+        closed.append(_make_tool_arc(call, step, sig, status, content, command=command))
+
+
+def _close_background_tasks(
+    sender: str, body: str, status: str, step: int, running: dict[str, dict[str, Any]],
+    closed: list[dict[str, Any]], subagents: dict[str, SubagentRecord],
+) -> bool:
+    """Apply exact-ID task completions and restart notices in both archive paths."""
+    completion = _task_completion(sender, body, status)
+    if completion:
+        output, final = completion
+        arc = running.pop(sender, None)
+        if arc:
+            closed.append(_make_tool_arc(arc["call_step"], step, arc["sig"], final, output, sender))
+        return True
+    if sender.lower() != "system" or not SERVER_RESTART_RE.match(body):
+        return False
+    for arc in running.values():
+        closed.append({**arc, "res_step": step, "status": "STOPPED (server restart)"})
+    running.clear()
+    for agent in subagents.values():
+        if agent.is_running:
+            agent.last_step = step
+            agent.status = f"Stopped (server restart @ step {step})"
+            agent.is_running = False
+    return True
+
+
+def _capture_arcs(closed: list[dict[str, Any]], running: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted([*closed[-8:], *running.values()], key=lambda arc: arc["res_step"])
 
 
 def _select_file_touches(
@@ -2193,6 +2275,10 @@ def _locate_checkpoint_and_guard(full_path: Path, up_to_checkpoint_step: int | N
     return checkpoints, cp_contents.get(target_cp, ""), (target_cp in already_rehydrated_after)
 
 
+def _canonical_step(record: dict[str, Any]) -> bytes:
+    return json.dumps(record, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+
+
 def _prefix_digest_up_to(full_path: Path, byte_limit: int, checkpoint: int) -> str | None:
     """Verify the boundary too: late rows can follow an unchanged saved prefix."""
     try:
@@ -2307,7 +2393,8 @@ def _load_previous_capture_if_verified(
                 meta = doc.get("meta") or {}
                 # Pre-fix v2 snapshots may contain unconfirmed writes/answers.
                 # An unfinished call also needs its original result slots replayed.
-                if meta.get("pending_results") is not False or not meta.get("history_sha256"):
+                if (meta.get("pending_results") is not False or not meta.get("history_sha256")
+                        or meta.get("result_matching_revision") != 1):
                     return None
                 if meta.get("conversation_id") != cur_cid:
                     return None
@@ -2351,6 +2438,7 @@ def build_rehydration(
     write_capture: bool = True,
     *,
     require_exact_checkpoint: bool = False,
+    explicit_subagent: bool | None = None,
 ) -> tuple[str, dict[str, Any]] | None:
     checkpoints, target_cp_content, is_already_done = _locate_checkpoint_and_guard(full_path, up_to_checkpoint_step)
     if not checkpoints:
@@ -2374,7 +2462,9 @@ def build_rehydration(
     ]
     ws_dirs = _resolve_workspace_dirs(full_path, workspace_paths)
     native_cp_users = parse_native_checkpoint_users(target_cp_content)
-    is_subagent = ("# Parent Agent Messages" in target_cp_content) or detect_subagent_transcript(full_path)
+    is_subagent = explicit_subagent
+    if is_subagent is None:
+        is_subagent = ("# Parent Agent Messages" in target_cp_content) or detect_subagent_transcript(full_path)
 
     # Lossless multi-checkpoint reuse via verified immutable capture (or safe legacy fallback).
     sealed_step = -1
@@ -2389,6 +2479,9 @@ def build_rehydration(
     open_bg_tasks: dict[str, dict[str, Any]] = {}
 
     prior = _load_previous_capture_if_verified(full_path, sealed_cache, target_cp, cur_cid, segments)
+    if prior is not None and prior["doc"]["meta"].get("is_subagent") != is_subagent:
+        # A stale worker snapshot may contain a synthetic parent brief instead of a user request.
+        prior = None
     if prior is not None:
         sealed_step = int(prior["up_to_step"])
         if prior["kind"] == "capture":
@@ -2504,7 +2597,7 @@ def build_rehydration(
         seg_max = min(int(seg["max_step"]), target_cp - 1)
         is_last_seg = seg_idx == len(segments) - 1
         is_ancestor_seg = not is_last_seg
-        if seg_min > seg_max or not seg_path.is_file():
+        if (seg_min > seg_max and not is_last_seg) or not seg_path.is_file():
             continue
         if seg_idx > 0 and int(seg["min_step"]) > sealed_step:
             _flush_ep(seg_min - 1)
@@ -2523,17 +2616,22 @@ def build_rehydration(
                     obj = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                step_idx = obj.get("step_index", -1)
+                step_idx = obj.get("step_index") if isinstance(obj, dict) else None
+                if type(step_idx) is not int or step_idx < 0:
+                    continue
+                if is_last_seg and step_idx == target_cp and obj.get("type") == "CHECKPOINT":
+                    # Include skipped malformed lines in the raw prefix so that repairing
+                    # one invalidates the snapshot, without losing the valid checkpoint.
+                    prefix_bytes_at_cp = fb.tell() - len(raw_line)
+                    break
                 if is_last_seg and step_idx <= seg_max:
-                    prefix_bytes_at_cp = fb.tell()
-                    # Distinguish a content edit from a JSONL formatting change.
-                    history.update(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("ascii"))
-                    history.update(b"\n")
+                    history.update(_canonical_step(obj))
                 if step_idx < seg_min:
                     continue
                 if step_idx > seg_max:
                     break
                 stype = obj.get("type")
+                matched = _observe_tool_step(results, obj)
                 if stype == "USER_INPUT":
                     utext = extract_user_text(str(obj.get("content") or ""))
                     if utext:
@@ -2545,13 +2643,11 @@ def build_rehydration(
                         dialogue_raw.append((step_idx, "user", f"[Step {step_idx} | User]:\n{utext}", utext))
                     pending_tools.clear()
                     last_tool_calls_meta.clear()
-                    results.start(step_idx, [])
                 elif stype == "PLANNER_RESPONSE":
                     _ensure_ep(step_idx)
                     tcs = obj.get("tool_calls") or []
                     last_tool_calls_meta = [str(tc.get("name") or "?") for tc in tcs]
                     if tcs:
-                        results.start(step_idx, tcs)
                         sig = summarize_tool_calls(tcs)
                         pending_tools.append(sig)
                         last_call_step = step_idx
@@ -2642,8 +2738,8 @@ def build_rehydration(
                 elif stype == "GENERIC":
                     _ensure_ep(step_idx)
                     gcontent = str(obj.get("content") or "")
-                    status_str = _tool_status(gcontent, str(obj.get("status") or ""))
-                    matched = results.take(obj) if status_str != "RUNNING" or BG_TASK_ID_RE.search(gcontent) else None
+                    command = _uses_command_header(matched)
+                    status_str = _tool_status(gcontent, str(obj.get("status") or ""), command=command)
                     call_step, call_sig = last_call_step, last_call_sig
                     if matched:
                         call_step, call = matched
@@ -2686,15 +2782,13 @@ def build_rehydration(
                             )
                             if cur_ep is not None:
                                 cur_ep.subagents.append(f"{srole}({scid[:8]})")
-                    m_task = BG_TASK_ID_RE.search(gcontent) if status_str == "RUNNING" else None
-                    if m_task:
-                        tid = m_task.group(1)
-                        open_bg_tasks[tid] = _make_tool_arc(call_step, step_idx, call_sig, status_str, gcontent, tid)
-                    elif status_str != "RUNNING" and is_last_seg and step_idx >= max(seg_min, target_cp - 10):
-                        only_reads = matched[1].get("name") == "read_file" if matched else (
-                            bool(last_tool_calls_meta) and all(n == "read_file" for n in last_tool_calls_meta))
-                        if status_str == "ERROR" or (gcontent and not only_reads):
-                            recent_tool_arcs.append(_make_tool_arc(call_step, step_idx, call_sig, status_str, gcontent))
+                    only_reads = matched[1].get("name") == "read_file" if matched else (
+                        bool(last_tool_calls_meta) and all(n == "read_file" for n in last_tool_calls_meta))
+                    recent = is_last_seg and step_idx >= max(seg_min, target_cp - 10)
+                    _record_tool_arc(
+                        call_step, step_idx, call_sig, status_str, gcontent, command, open_bg_tasks, recent_tool_arcs,
+                        include_result=recent and (status_str == "ERROR" or (bool(gcontent) and not only_reads)),
+                    )
                 elif stype == "SYSTEM_MESSAGE":
                     scontent = str(obj.get("content") or "")
                     if is_recall_system_msg(scontent) or is_nudge_system_msg(scontent):
@@ -2702,23 +2796,8 @@ def build_rehydration(
                     outer = parse_outer_system_message(scontent)
                     sender_id, reply_body = outer if outer else ("", "")
                     reply_body = reply_body.strip()
-                    completion = _task_completion(sender_id, reply_body, str(obj.get("status") or ""))
-                    if completion:
-                        res_body, new_status = completion
-                        arc = open_bg_tasks.pop(sender_id, None)
-                        if arc is None:
-                            continue
-                        recent_tool_arcs.append(_make_tool_arc(arc["call_step"], step_idx, arc["sig"], new_status, res_body, sender_id))
-                        continue
-                    if sender_id.lower() == "system" and SERVER_RESTART_RE.match(reply_body):
-                        for arc in open_bg_tasks.values():
-                            recent_tool_arcs.append({**arc, "res_step": step_idx, "status": "STOPPED (server restart)"})
-                        open_bg_tasks.clear()
-                        for srec in subagents.values():
-                            if srec.is_running:
-                                srec.last_step = step_idx
-                                srec.status = f"Stopped (server restart @ step {step_idx})"
-                                srec.is_running = False
+                    if _close_background_tasks(sender_id, reply_body, str(obj.get("status") or ""), step_idx,
+                                               open_bg_tasks, recent_tool_arcs, subagents):
                         continue
                     if SUBAGENT_ID_RE.fullmatch(sender_id):
                         if is_subagent and not parent_brief_captured and step_idx <= 4:
@@ -2818,9 +2897,7 @@ def build_rehydration(
     # A restart can close several arcs at one step. Keep each task independently.
     unique_arcs = {(a["call_step"], a["res_step"], a["task_id"]): a for a in recent_tool_arcs}
     recent_tool_arcs = sorted(unique_arcs.values(), key=lambda a: a["res_step"])
-    capture_tool_arcs = sorted(
-        [*recent_tool_arcs[-8:], *open_bg_tasks.values()], key=lambda a: a["res_step"]
-    )
+    capture_tool_arcs = _capture_arcs(recent_tool_arcs, open_bg_tasks)
 
     prefix_sha = _prefix_digest_up_to(full_path, prefix_bytes_at_cp, target_cp)
     if not prefix_sha:
@@ -2837,6 +2914,7 @@ def build_rehydration(
             "transcript_prefix_bytes": prefix_bytes_at_cp,
             "transcript_prefix_sha256": prefix_sha,
             "history_sha256": history.hexdigest(),
+            "result_matching_revision": 1,
             "pending_results": results.requires_replay(),
             "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         },
@@ -3401,8 +3479,13 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
         reverse=True,
     )
     if not expected_sha256 and len(captures) > 1:
-        state, _ = _read_hook_state(full_path.with_name("recall_state.json"))
-        current = state.get("last_rehydrated_checkpoint")
+        # Publication can precede the state commit, and numbering can rewind.
+        if full_path.name == "transcript_full.jsonl":
+            checkpoints, _, _ = _locate_checkpoint_and_guard(full_path, None)
+            current = checkpoints[-1] if checkpoints else None
+        else:
+            state, _ = _read_hook_state(full_path.with_name("recall_state.json"))
+            current = state.get("last_rehydrated_checkpoint")
         if current is not None:
             active = _capture_path_for_cp(full_path, current)
             if active in captures:
@@ -3435,6 +3518,7 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
     decisions: list[dict[str, Any]] = []
     subagents_map: dict[str, SubagentRecord] = {}
     tool_arcs: list[dict[str, Any]] = []
+    open_bg_tasks: dict[str, dict[str, Any]] = {}
     cur_ep: EpisodeSummary | None = None
     next_ep = 1
     last_call_step = -1
@@ -3461,8 +3545,8 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
                 if sidx > smax:
                     break
                 stype = obj.get("type")
+                matched = _observe_tool_step(results, obj)
                 if stype == "USER_INPUT":
-                    results.start(sidx, [])
                     ut = extract_user_text(str(obj.get("content") or ""))
                     if ut:
                         if cur_ep is not None:
@@ -3477,7 +3561,6 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
                 elif stype == "PLANNER_RESPONSE":
                     tcs = obj.get("tool_calls") or []
                     if tcs:
-                        results.start(sidx, tcs)
                         last_call_step = sidx
                         last_call_sig = summarize_tool_calls(tcs)
                         for tc in tcs:
@@ -3490,24 +3573,23 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
                                 ft.last_step = sidx
                 elif stype == "GENERIC":
                     content = str(obj.get("content") or "")
-                    status = _tool_status(content, str(obj.get("status") or ""))
-                    matched = results.take(obj) if status != "RUNNING" or BG_TASK_ID_RE.search(content) else None
+                    command = _uses_command_header(matched)
+                    status = _tool_status(content, str(obj.get("status") or ""), command=command)
                     call_step, call_sig = last_call_step, last_call_sig
                     if matched:
                         call_step, call = matched
                         call_sig = summarize_tool_calls([call])
                         _record_confirmed_result(call, call_step, sidx, content, decisions, files_map, status)
-                    if status == "ERROR":
-                        cleaned, ec = _clean_tool_output(content, 4000)
-                        tool_arcs.append({
-                            "call_step": call_step, "res_step": sidx, "sig": call_sig,
-                            "status": "ERROR", "exit_code": ec, "output": cleaned,
-                        })
+                    _record_tool_arc(call_step, sidx, call_sig, status, content, command, open_bg_tasks,
+                                     tool_arcs, include_result=status == "ERROR")
                 elif stype == "SYSTEM_MESSAGE":
                     sc = str(obj.get("content") or "")
                     if is_recall_system_msg(sc) or is_nudge_system_msg(sc):
                         continue
                     outer = parse_outer_system_message(sc)
+                    if outer and _close_background_tasks(outer[0], outer[1].strip(), str(obj.get("status") or ""),
+                                                        sidx, open_bg_tasks, tool_arcs, subagents_map):
+                        continue
                     if outer and SUBAGENT_ID_RE.fullmatch(outer[0]):
                         sid, body = outer
                         subagents_map[sid] = SubagentRecord(
@@ -3524,7 +3606,7 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
         "user_requests": user_requests,
         "decisions": decisions[-12:],
         "subagents": [sb.to_dict() for sb in subagents_map.values()],
-        "tool_arcs": tool_arcs[-10:],
+        "tool_arcs": _capture_arcs(tool_arcs, open_bg_tasks),
         "files": [ft.to_dict() for ft in sorted(files_map.values(), key=lambda x: x.last_step, reverse=True)],
         "artifacts": [],
         "skills": [],
@@ -3764,13 +3846,13 @@ def cli_select_capture(
     return _fit_cli_page(raw_body, offset, page_bytes, max_output_bytes, _render_page)
 
 
-def _archive_role(obj: dict[str, Any], cid: str) -> tuple[str, str]:
+def _archive_role(obj: dict[str, Any], cid: str, *, command: bool = True) -> tuple[str, str]:
     """Classify the outer message, never reports or notices quoted in its body."""
     kind = str(obj.get("type") or "")
     status = str(obj.get("status") or "")
     content = str(obj.get("content") or "")
     if kind == "GENERIC":
-        return "TOOL", _tool_status(content, status)
+        return "TOOL", _tool_status(content, status, command=command)
     if kind == "SYSTEM_MESSAGE":
         outer = parse_outer_system_message(content)
         if outer:
@@ -3784,7 +3866,7 @@ def _archive_role(obj: dict[str, Any], cid: str) -> tuple[str, str]:
     return kind, status
 
 
-def _format_archive_step(obj: dict[str, Any], verbose: bool = False, cid: str = "") -> str:
+def _format_archive_step(obj: dict[str, Any], verbose: bool = False, cid: str = "", *, command: bool = True) -> str:
     sidx = obj.get("step_index", -1)
     stype = str(obj.get("type") or "?")
     status = str(obj.get("status") or "")
@@ -3809,9 +3891,9 @@ def _format_archive_step(obj: dict[str, Any], verbose: bool = False, cid: str = 
             parts.append(clip_utf8_head_tail(content.strip(), cap, 0.7, "...[response clipped; use `--step N --offset 0` for lossless read]..."))
         return "\n".join(parts)
     if stype == "GENERIC":
-        _, status = _archive_role(obj, cid)
+        _, status = _archive_role(obj, cid, command=command)
         cap = 5000 if verbose else 2200
-        cleaned, exit_c = _clean_tool_output(content, cap)
+        cleaned, exit_c = _clean_tool_output(content, cap, command=command)
         if not cleaned and status != "ERROR":
             return ""
         tag = f" | {status}" if status and status != "DONE" else ""
@@ -3997,6 +4079,7 @@ def cli_expand_range(
         smin, smax = int(seg["min_step"]), int(seg["max_step"])
         if smax < global_min or smin > global_max:
             continue
+        results = _PendingTools()
         sp = Path(seg["path"])
         if not sp.is_file():
             continue
@@ -4009,13 +4092,15 @@ def cli_expand_range(
                 except json.JSONDecodeError:
                     continue
                 sidx = obj.get("step_index", -1)
-                if sidx < max(smin, global_min):
+                if sidx < smin:
                     continue
                 if sidx > min(smax, global_max):
                     break
+                matched = _observe_tool_step(results, obj)
                 if not _in_ranges(sidx):
                     continue
-                rendered = _format_archive_step(obj, verbose=verbose, cid=str(seg["cid"]))
+                rendered = _format_archive_step(obj, verbose=verbose, cid=str(seg["cid"]),
+                                                command=_uses_command_header(matched))
                 if not rendered:
                     continue
                 rb = utf8_len(rendered) + 2
@@ -4081,6 +4166,7 @@ def cli_search_archive(
     cur_cid, segs = _iter_full_lineage_steps(full_path)
     hits: list[dict[str, Any]] = []
     for seg in segs:
+        results = _PendingTools()
         smin, smax = int(seg["min_step"]), int(seg["max_step"])
         sp = Path(seg["path"])
         if not sp.is_file():
@@ -4102,7 +4188,8 @@ def cli_search_archive(
                 stype = str(obj.get("type") or "")
                 if stype == "CHECKPOINT":
                     continue
-                role, status_s = _archive_role(obj, str(seg["cid"]))
+                matched = _observe_tool_step(results, obj)
+                role, status_s = _archive_role(obj, str(seg["cid"]), command=_uses_command_header(matched))
                 if target_type and target_type not in (role, stype):
                     continue
                 if errors_only and status_s != "ERROR":
@@ -4332,9 +4419,8 @@ def _parse_non_neg_int(val: Any) -> int | None:
     return None
 
 
-def _is_subagent_payload(
-    payload: dict[str, Any], env: dict[str, str] | None = None, *, transcript: Path | None = None,
-) -> bool:
+def _explicit_subagent_role(payload: dict[str, Any], env: dict[str, str] | None = None) -> bool | None:
+    """Return an explicit host role, or None when transcript inference is needed."""
     e = env if env is not None else os.environ
     if str(e.get("ANTIGRAVITY_PARENT_CONVERSATION_ID", "")).strip():
         return True
@@ -4350,9 +4436,10 @@ def _is_subagent_payload(
     primary = False
     roots: set[str] = set()
     for bag in bags:
-        root = str(bag.get("rootConversationId") or bag.get("root_conversation_id") or "").strip()
-        if root:
-            roots.add(root)
+        for key in ("rootConversationId", "root_conversation_id"):
+            root = str(bag.get(key) or "").strip()
+            if root:
+                roots.add(root)
         for bkey in ("subagent", "isSubagent", "is_subagent", "swarmWorker", "isSwarmWorker", "is_swarm_worker"):
             if bag.get(bkey) is True:
                 return True
@@ -4369,7 +4456,7 @@ def _is_subagent_payload(
         if isinstance(swarm_obj, dict) and (swarm_obj.get("isWorker") is True or swarm_obj.get("is_worker") is True):
             return True
     env_root = str(e.get("ANTIGRAVITY_ROOT_CONVERSATION_ID") or "").strip()
-    if not roots and env_root:
+    if env_root:
         roots.add(env_root)
     conv_id = str(
         payload.get("conversationId")
@@ -4379,9 +4466,17 @@ def _is_subagent_payload(
         or e.get("ANTIGRAVITY_CONVERSATION_ID")
         or ""
     ).strip()
-    if roots and conv_id:
+    if roots:
+        # An inconsistent or unverifiable root must not authorize blocking a wake-up.
         return roots != {conv_id}
-    return not primary and transcript is not None and detect_subagent_transcript(transcript)
+    return False if primary else None
+
+
+def _is_subagent_payload(
+    payload: dict[str, Any], env: dict[str, str] | None = None, *, transcript: Path | None = None,
+) -> bool:
+    role = _explicit_subagent_role(payload, env)
+    return role if role is not None else transcript is not None and detect_subagent_transcript(transcript)
 
 
 def _idle_notice_minutes_from_text(text: Any) -> int | None:
@@ -4806,6 +4901,49 @@ def run_hook() -> None:
         _run_locked_hook(payload, compact_path, full_path, state_path)
 
 
+def _verified_recovery_view(full_path: Path, checkpoint: int, cache: dict[str, Any]) -> dict[str, Any] | None:
+    """Migration only: older states cannot compare canonical transcript digests."""
+    digest = cache.get("capture_sha256")
+    if not isinstance(digest, str) or not digest or cache.get("up_to_step") != checkpoint - 1:
+        return None
+    try:
+        doc, _ = _load_verified_capture(_capture_path_for_cp(full_path, checkpoint), digest)
+    except (OSError, ValueError):
+        return None
+    meta = doc.get("meta")
+    if (not isinstance(meta, dict) or meta.get("checkpoint") != checkpoint
+            or meta.get("conversation_id") != infer_cid_from_transcript_path(full_path)
+            or meta.get("transcript_prefix_sha256") != cache.get("prefix_sha256")):
+        return None
+    # Compare all archived content and lineage, not generated/serialization fields.
+    for key in ("created_at", "transcript_prefix_sha256", "transcript_prefix_bytes",
+                "history_sha256", "result_matching_revision"):
+        meta.pop(key, None)
+    return doc
+
+
+def _history_digest_before(path: Path, checkpoint: int) -> str | None:
+    """Recompute canonical history only on recovery paths with no usable byte match."""
+    history = hashlib.sha256()
+    try:
+        with path.open("rb") as stream:
+            for raw in stream:
+                if not raw.strip():
+                    continue
+                record = json.loads(raw)
+                index = record.get("step_index") if isinstance(record, dict) else None
+                if type(index) is not int or index < 0:
+                    return None
+                if index >= checkpoint:
+                    if index == checkpoint and record.get("type") == "CHECKPOINT":
+                        return history.hexdigest()
+                    return None
+                history.update(_canonical_step(record))
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def _retry_matches_capture(retry: Path, full_path: Path, checkpoint: int) -> bool:
     """Only retry an aged first checkpoint when the failed delivery still matches."""
     try:
@@ -4814,9 +4952,15 @@ def _retry_matches_capture(retry: Path, full_path: Path, checkpoint: int) -> boo
             return False
         doc, _ = _load_verified_capture(_capture_path_for_cp(full_path, checkpoint), digest)
         meta = doc["meta"]
-        return (meta["checkpoint"] == checkpoint and bool(meta["transcript_prefix_sha256"])
-                and _prefix_digest_up_to(full_path, meta["transcript_prefix_bytes"], checkpoint)
-                == meta["transcript_prefix_sha256"])
+        if meta["checkpoint"] != checkpoint or meta["conversation_id"] != infer_cid_from_transcript_path(full_path):
+            return False
+        if (meta["transcript_prefix_sha256"] and _prefix_digest_up_to(
+                full_path, meta["transcript_prefix_bytes"], checkpoint) == meta["transcript_prefix_sha256"]):
+            return True
+        # Permit a JSON rewrite only against the verified capture's normalized
+        # history. Do not guess across a damaged row or a different checkpoint.
+        digest = meta.get("history_sha256")
+        return bool(digest) and digest == _history_digest_before(full_path, checkpoint)
     except (OSError, ValueError, TypeError, KeyError):
         return False
 
@@ -4950,10 +5094,14 @@ def _run_locked_hook(payload: dict[str, Any], compact_path: Path, full_path: Pat
         ws_paths.append(str(payload["cwd"]))
 
     ancestors = resolve_fork_ancestors(full_path, None if refresh else cached_ancestors)
+    legacy_view = None
+    if refresh and sealed_cache and not sealed_cache.get("history_sha256") and not already_done:
+        legacy_view = _verified_recovery_view(full_path, latest_cp, sealed_cache)
     before = full_path.stat()
     res = build_rehydration(
         full_path, up_to_checkpoint_step=latest_cp, ancestors=ancestors, workspace_paths=ws_paths,
         sealed_cache=None if refresh else sealed_cache, require_exact_checkpoint=True,
+        explicit_subagent=_explicit_subagent_role(payload),
     )
     if res is None:
         print("{}")
@@ -4969,6 +5117,12 @@ def _run_locked_hook(payload: dict[str, Any], compact_path: Path, full_path: Pat
     cache["full_stamp"] = [before.st_size, before.st_mtime_ns]
     if refresh and sealed_cache and sealed_cache.get("history_sha256") == cache["history_sha256"]:
         repair_only = True
+    elif legacy_view is not None and legacy_view == _verified_recovery_view(full_path, latest_cp, cache):
+        # The compact log may still contain exactly the old full prefix, including
+        # planner text not retained by a legacy capture. Prefer that stronger evidence.
+        repair_only = True
+        if (type(size) is int and digest and _prefix_digest_up_to(compact_path, size, latest_cp) == digest):
+            repair_only = _history_digest_before(compact_path, latest_cp) == cache["history_sha256"]
     deliver = not (repair_only or already_done or stats["already_delivered"])
     saved = commit(ancestors, cache)
     if not saved and deliver and first_observation:

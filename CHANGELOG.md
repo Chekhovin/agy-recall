@@ -2,6 +2,22 @@
 
 All notable changes to **agy-recall** are documented in this file.
 
+## [4.2.3] - 2026-12-27
+
+### Fixed
+- **Tool replies**: Do not confirm answers or writes from ambiguous replies across batches or from overlapping calls that reuse an ID.
+- **Delivery**: Verify normalized history before retrying a failed first state write after 8 steps. Read the top-level step index regardless of JSON field order or body length.
+- **Session identity**: Let conflicting root IDs pass through the idle guard without blocking or counting. Keep long initial prompts from misclassifying main sessions as workers.
+- **Read coverage and archive queries**: Preserve literal numeric headings and command-like text from identified non-command tools. Track background task completions and restarts in archive lookups even without saved snapshots.
+
+### Recovery and compatibility
+- Skip malformed history rows while keeping their bytes in the checkpoint prefix check so repaired rows invalidate stale snapshots.
+- Prefer the snapshot for the latest full-log checkpoint when a state write lags behind snapshot publication.
+- Compare verified legacy captures during upgrades to avoid duplicate cards after JSON reformatting. Replay snapshots missing current tool-matching metadata at the next compaction.
+
+### Verification
+- Added 9 regression and 3 recovery compatibility tests, bringing the functional suite to 60 checks. Python 3.10+ standard library only. No configuration changes required.
+
 ## [4.2.2] - 2026-12-27
 
 ### Fixed
