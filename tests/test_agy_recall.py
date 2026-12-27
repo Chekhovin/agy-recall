@@ -2832,7 +2832,7 @@ def test_numbered_read_never_expands_requested_range() -> None:
 
 
 def test_pending_receipt_work_scales_with_calls_not_backlog() -> None:
-    # Count actual ID comparisons and hashes, not wall time on a shared CI runner.
+    # Count ID comparisons and hashes so host load cannot skew the assertion.
     class MeteredID(str):
         operations = 0
 
