@@ -2,6 +2,20 @@
 
 All notable changes to **agy-recall** are documented in this file.
 
+## [4.2.1] - 2026-12-27
+
+### Fixed
+- **Decisions and edits**: Match tool results by call ID and only record confirmed answers and successful writes. Failed or pending edits no longer clear read coverage.
+- **Read coverage**: Compare historical bodies with current lines so a rewrite or append before first replay does not silently mark new content as read.
+- **Idle guard and reminders**: Check the full transcript tail before terminating an idle wake-up. Allow the turn if the cooldown cannot be saved. Honor explicit worker identity when deciding whether to send a high-water reminder.
+- **Checkpoint recovery**: Defer delivery on write failure, retry incomplete captures, and rebuild snapshots after history changes at the same checkpoint. A nonblocking per-conversation lock prevents concurrent duplicate delivery.
+- **Archive CLI**: Classify background completions and errors consistently, enforce UTF-8 page and output budgets, and reject ambiguous conversation prefixes instead of choosing a session silently.
+
+### Verification and compatibility
+- Added 11 regression groups covering 12 defects, bringing the functional suite to 37 checks.
+- Python 3.10+ standard library only. Existing captures remain readable. Snapshots without result-confirmation metadata are replayed from the original logs at the next compaction.
+- For ambiguous IDs, use the full conversation ID or `--transcript`. If a page cannot fit its metadata or next UTF-8 character, increase the reported byte limit.
+
 ## [4.2.0] - 2026-12-11
 
 ### Added

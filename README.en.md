@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="./assets/readme/hero.png" width="100%" alt="agy-recall v4.2: Automatic archive snapshots, focused context recovery, idle wake-up guard, and book-style history lookup for Antigravity">
+  <img src="./assets/readme/hero.png" width="100%" alt="agy-recall v4.2.1: Automatic archive snapshots, focused context recovery, idle wake-up guard, and book-style history lookup for Antigravity">
 </p>
 
 <p align="center">
@@ -19,12 +19,12 @@
 
 Out of the box, Antigravity's compaction keeps only the ~10 latest prompts and a rough summary—dropping edited line numbers, command exit codes, confirmed answers, subagent findings, session `task.md` checklists, and context from before a `/fork`. Dumping every old file back in full is no better: stale docs quickly eat up the fresh window.
 
-| What Matters | Native `/compact` / Auto-Compaction | With `agy-recall` (`v4.2.0`) |
+| What Matters | Native `/compact` / Auto-Compaction | With `agy-recall v4.2.1` |
 | :--- | :--- | :--- |
 | **What survives `/compact`** | High-level summary only; edited line ranges, decisions, and background task results vanish | The local snapshot stores structured state, the original transcript retains step-level history, and live disk files supply workspace and skill bodies |
 | **Long docs & older edits** | Previously read line ranges are forgotten, triggering repeat full-file reads | Recent edits keep exact line numbers and the latest active skill stays inline; read-only docs, skills unused for `> 80` steps, and edits older than `80` steps fold into a **compact index & read/unread line map** |
 | **Looking up older details** | Folded steps and multi-kilobyte stacktraces cannot be retrieved intact | Flip back like a book: `--list` for the table of contents, `--select` for sections, `--expand` for step ranges, `--step` to page through giant logs intact, and `--search` for errors |
-| **Idle wake-ups & everyday overhead** | Host idle notices can wake long sessions and re-read full history unnecessarily | Blocks pure host idle wake-ups in-process (strictly allowing new prompts and task completions), while normal turns only verify the prefix hash with no daemon or extra tool definitions |
+| **Idle wake-ups & everyday overhead** | Idle notices can trigger unnecessary rereads | The hook checks both logs and pending messages in-process. Uncertain turns pass through. No daemon or extra tool definitions. |
 
 ## 30-Second Install & Quick Start
 
@@ -74,17 +74,18 @@ Copy `agy_recall.py` to `~/.gemini/config/hooks/agy_recall.py` and merge this bl
 
 Once installed, `agy-recall` works quietly across every workspace with zero setup:
 
-- **Structured snapshot and focused recovery**. Once `transcript_full.jsonl` reaches the matching checkpoint after `/compact` or auto-compaction, the next model turn receives a recovery card (press `Ctrl+O` to inspect). It prioritizes code modified within the last 80 steps, background task results, subagent findings, confirmed decisions, and `task.md`. The snapshot stores file and skill metadata and outlines, and the card reads file excerpts from live disk.
+- **Snapshots and focused recovery**. Once the logs agree and the snapshot and state are saved, the card (`Ctrl+O`) highlights recent edits, background results, subagent replies, confirmed decisions and `task.md`. Questions and writes require a matching `DONE` result. IDs take precedence; only calls and results without IDs use positional matching. Failed or pending edits do not invalidate read ranges.
+- **Read coverage**. Replay checks available read output line by line against the current file. Mismatches do not count as reads, and appends do not extend a historical read. Older logs with only a valid window header retain the reported range but cannot verify its former contents. File and skill excerpts come from live disk, not historical file backups.
 - **Three preset modes via `AGY_RECALL_PROFILE`**:
   - `progressive` (**default**): Keeps up to 3 recently edited files and 10 dialogue turns inline. One active skill touched within 15 steps has a reserved inline slot capped at `3,500 B` within the shared `7,500 B` budget for skills and Brain artifacts. Additional tiny recent skills may stay inline when indexing saves less than `1,000 B` and budget remains.
   - `balanced`: Keeps more recent small files and recent small skills inline, folding only large (`> 400` lines / `> 12 KB`) or long-untouched items into the index;
   - `full`: Classic full-inline mode, ready as a one-variable fallback anytime.
-- **One gentle heads-up before the window fills**: Nudges main sessions at most once per cycle past ~88% capacity (`450,000` tokens by default; automatically muted inside subagents). Set `AGY_RECALL_NUDGE=0` to disable or `AGY_RECALL_HIGH_WATER=460000` to adjust.
-- **In-process host idle wake-up guard (new in `v4.2.0`)**: When the host emits a pure idle notice (`The conversation has been idle for Xm...`) while waiting on long commands or subagents, `agy-recall` checks both the trailing `transcript.jsonl` steps and the Antigravity `2.38+` `.system_generated/messages/undelivered/` queue on primary `invocationNum == 0` turns. When no new user input or task completion message is present, it short-circuits with `{"terminationBehavior":"terminate"}` (with a 300s spin-cooldown and strict fail-open fallback). Configure via `AGY_RECALL_IDLE_GUARD=block|observe|off` (default `block`) and `AGY_RECALL_IDLE_COOLDOWN_SEC=300`.
+- **High-water reminder**. Main conversations get at most one reminder per cycle (`450,000` tokens by default). Explicit worker flags, parent IDs and host environment markers take precedence over transcript heuristics. Disable it with `AGY_RECALL_NUDGE=0` or set `AGY_RECALL_HIGH_WATER=460000`.
+- **Idle wake-up guard**. Only main turns with `invocationNum == 0` qualify. The hook checks the compact transcript and the Antigravity `2.38+` pending queue, then compares the full transcript tail before blocking. New input, a task completion, inconsistent logs or a failed cooldown write lets the turn through. Configure `AGY_RECALL_IDLE_GUARD=block|observe|off` (default `block`) and `AGY_RECALL_IDLE_COOLDOWN_SEC=300`.
 
 ### 3. Look Up Earlier History Like a Book
 
-Nothing runs in the background or registers persistent tools in your prompt. Instead, the top of every recovery card includes copy-ready lookup commands for the current session (accepting full IDs or 8-char prefixes across `/fork` parents, plus `--format json` when needed):
+The recovery card includes lookup commands for the current conversation, with `/fork` ancestry and optional `--format json`. Replace `7739f9f1` with a full ID or unique prefix. Ambiguous prefixes no longer pick the newest conversation. Use a full ID or replace `--cid` with `--transcript <full-log-path>` if multiple matches remain.
 
 ```bash
 # 1. Browse the table of contents: see saved sections, file entries, item counts, and sizes
@@ -103,13 +104,17 @@ python -X utf8 ~/.gemini/config/hooks/agy_recall.py --cid 7739f9f1 --step 84 --o
 python -X utf8 ~/.gemini/config/hooks/agy_recall.py --cid 7739f9f1 --search "AssertionError" --errors-only --order oldest
 ```
 
+`--type TOOL` and `--expand` include background completions whose sender matches the task ID. `--errors-only` finds nonzero exits. `--type SUBAGENT` excludes ordinary notices, task completions, self-messages and Swarm broadcasts.
+
+`--page-bytes` limits UTF-8 content per page. `--max-output-bytes` covers the whole response, including metadata, escaping and the final newline. Continue from `next_offset` rather than adding the requested page size. If metadata or the next complete character cannot fit, the command exits nonzero; increase the corresponding limit.
+
 ## How It Works
 
 <p align="center">
   <img src="./assets/readme/workflow.svg" width="100%" alt="agy-recall workflow: verify the compact log, save a snapshot after compaction, and look up details on demand">
 </p>
 
-1. **Check the compact log**. `agy-recall` verifies the entire previously scanned prefix with SHA-256. It parses appended records if verification succeeds and rescans the log if it fails. It returns `{}` when there is no new checkpoint or high-water nudge.
+1. **Verify history**. The hook checks the previously scanned prefix of the compact log. If a reused checkpoint number refers to a changed full-log prefix, it rebuilds the snapshot without resending a marked delivery. `--list` and `--select` avoid stale snapshots that conflict with the full transcript. Pinning a mismatched digest returns an error.
 2. **Save a snapshot, then build the handoff**. `agy-recall` stitches together `/fork` parent history and writes `recall_capture_cp<N>.json` with a SHA-256 digest. It stores the user request timeline, decisions, subagent summaries, file and skill metadata and outlines, the episode directory, up to 8 recent closed tool arcs with up to `8,000 B` of output each, and all identifiable running background tasks. The handoff puts lookup commands at the top of Part 1 and keeps each part within `43 KB`.
 3. **Look up details at the source**. Use `--list` and `--select` for the structured snapshot. Use `--expand` or `--search` to locate raw history in `transcript_full.jsonl`, and `--step` to read exact steps and page through giant stack traces losslessly. Use `read_file` to read full workspace files and skills from live disk.
 
@@ -126,16 +131,16 @@ Measured end-to-end on a real multi-agent coding session (861 steps total, `2.33
 | **Looking up old details later** | Nearly 200 steps after compaction, one `--search` call pinpointed pre-compaction env definitions from `step=581/584` | **Instant recall across compaction boundaries** |
 | **Stability & prompt cache** | Fired once with 0 duplicate triggers or errors across 77 later turns; **`96.22%`** cache hit rate over 77 post-recovery turns (**`96.01%`** across all 78 turns, peaking at **`99.19%`** across 46 straight turns) | **Fires once cleanly without thrashing cache** |
 
-### Reproducible Local Benchmark (v4.2.0)
+### Reproducible Local Benchmark (v4.2.1)
 
-`benchmarks/replay_bench.py` runs four synthetic scenarios in isolated temporary directories. The table reports median build times from five runs on Python 3.14.6 / Windows.
+`benchmarks/replay_bench.py` runs four synthetic scenarios in isolated directories. The table reports median build times from five runs on Python 3.15.3 / Windows. The 861-step session above is a historical observation, not a prediction of cache hit rates.
 
 | Scenario | `full` | `balanced` | `progressive` (default) | `progressive` vs `full` | `progressive` Build (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **1. Heavy coding + 4,600-line manual + old skill** | 46,086 B (2p) | 34,486 B (1p) | **14,474 B (1p)** | **−68.6%** | 7.1 ms |
-| **2. Short session (tiny files kept directly inline)** | 2,844 B (1p) | 2,848 B (1p) | **2,851 B (1p)** | +0.2% | 1.5 ms |
-| **3. Subagent auditing `node_modules`** | 5,588 B (1p) | 5,592 B (1p) | **2,900 B (1p)** | **−48.1%** | 1.6 ms |
-| **4. 28 KB stacktrace + lossless paged lookup** | 4,868 B (1p) | 4,872 B (1p) | **4,875 B (1p)** | +0.1% | 1.3 ms |
+| **1. Heavy coding + 4,600-line manual + old skill** | 46,086 B (2p) | 34,486 B (1p) | **14,474 B (1p)** | **−68.6%** | 12.7 ms |
+| **2. Short session (tiny files kept directly inline)** | 2,844 B (1p) | 2,848 B (1p) | **2,851 B (1p)** | +0.2% | 3.4 ms |
+| **3. Subagent auditing `node_modules`** | 5,588 B (1p) | 5,592 B (1p) | **2,899 B (1p)** | **−48.1%** | 2.8 ms |
+| **4. 28 KB stacktrace + lossless paged lookup** | 4,868 B (1p) | 4,872 B (1p) | **4,875 B (1p)** | +0.1% | 3.2 ms |
 
 - In Scenario 4, `--step` reconstructed the complete **28,838 B** error step across **3 pages** and verified both the bytes and the SHA-256 digest against the fixture.
 - Each run starts without a snapshot, and build time includes writing it for every profile. The byte counts measure the UTF-8 text injected into the host. Follow-up lookups and model calls add their own time and token cost. Scenario 2 keeps tiny files inline. In Scenarios 1 and 3, the default `progressive` profile delivers the handoff in one part.
@@ -147,7 +152,8 @@ python -X utf8 benchmarks/replay_bench.py --iterations 5
 ## Limitations & Timing
 
 - Antigravity has no separate post-compaction hook. After manual `/compact`, the recovery card usually arrives with your next message. During mid-turn auto-compaction, the host runs the hook before writing the checkpoint, so the model initially sees the built-in summary. Once the matching checkpoint appears in the full transcript, the next tool step or follow-up delivers the card.
-- **Fail-open by design**: If a log file is truncated, unreadable, or times out, `agy-recall` quietly outputs `{}` and exits `0` so it never blocks your chat.
+- **Concurrency and retries**. Each session uses `recall_state.lock` for process-level exclusion. A busy hook returns `{}`; the OS releases the lock when the process exits, even though the file remains. A failed snapshot or cursor write defers delivery without acknowledging the checkpoint. Older snapshots remain readable; subsequent compactions replay the source log if confirmation metadata is absent or relevant results are pending.
+- **Fail-open behavior**. If the hook catches an exception it returns `{}` and exits normally. No output or exit status can be guaranteed if the host forcibly stops the process.
 
 ## Acknowledgments
 
