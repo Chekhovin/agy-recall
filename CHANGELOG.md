@@ -2,6 +2,21 @@
 
 All notable changes to **agy-recall** are documented in this file.
 
+## [4.2.4] - 2026-12-28
+
+### Fixed
+- **Session identity**: Long model replies no longer authorize main-session reminders or idle termination. Conflicting root IDs no longer promote self-messages or Swarm broadcasts to parent instructions.
+- **Tool replies and reads**: Avoid assigning overlapping anonymous replies to later questions or edits. Reject read ranges outside the requested lines.
+- **Checkpoint recovery**: Bind pending checkpoints to the history that produced them. Preserve genuine plan changes when both logs are rewritten, and save verified migration evidence before replacing a legacy snapshot.
+- **Archive queries**: Follow transcript order when the newest snapshot is missing, isolate malformed tool fields, and apply the same tool history selection rules with or without a snapshot.
+
+### Performance
+- Index outstanding calls by ID instead of rescanning the backlog on each batch. The replay benchmark now measures user-only searches with 500 to 4,000 outstanding calls and a 4,000-call completed control.
+
+### Verification and compatibility
+- Added 10 functional and compatibility regression tests and one performance regression test, bringing the suite to 71 checks.
+- Python 3.10+ standard library only. Existing snapshots remain readable. Older result-matching metadata triggers a replay on the next compaction. No configuration changes required.
+
 ## [4.2.3] - 2026-12-27
 
 ### Fixed

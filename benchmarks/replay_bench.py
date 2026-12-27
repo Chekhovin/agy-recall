@@ -2,7 +2,7 @@
 """Reproducible isolated synthetic benchmark for agy-recall v4 (full vs balanced vs progressive).
 
 Measures injected payload bytes, chunk count, build latency including capture writes,
-and lossless cursor recall across 4 realistic synthetic scenarios without touching ~/.gemini/.
+lossless cursor recall, and user-only search with growing pending tool batches.
 """
 
 from __future__ import annotations
@@ -200,6 +200,33 @@ def _verify_cursor_recall(path: Path, step: int, expected: bytes) -> dict[str, A
     return {"pages": pages, "rebuilt_bytes": len(rebuilt), "lossless_verified": True}
 
 
+def _pending_search_benchmark(base: Path, iters: int) -> list[dict[str, Any]]:
+    """Time archive search only, not fixture construction or Python startup."""
+    log = base / "pending" / "transcript_full.jsonl"
+    log.parent.mkdir()
+    results = []
+    for count, resolved in ((500, False), (1000, False), (2000, False), (4000, False), (4000, True)):
+        rows = [{"step_index": 0, "type": "USER_INPUT", "content": "Begin"}]
+        for i in range(count):
+            call = {"id": str(i), "name": "run_command", "args": {"CommandLine": "test"}}
+            rows.append({"step_index": len(rows), "type": "PLANNER_RESPONSE", "tool_calls": [call]})
+            if resolved:
+                rows.append({"step_index": len(rows), "type": "GENERIC", "status": "DONE",
+                             "tool_call_id": str(i), "content": "ok"})
+        target = len(rows)
+        rows.append({"step_index": target, "type": "USER_INPUT", "content": "NeedleMatch"})
+        _write_jsonl(log, rows)
+        samples = []
+        for _ in range(iters):
+            started = time.perf_counter()
+            reply = ar.cli_search_archive(log, "NeedleMatch", step_type="USER", fmt="json")
+            samples.append((time.perf_counter() - started) * 1000)
+            if [item["step"] for item in json.loads(reply)["hits"]] != [target]:
+                raise RuntimeError("Tool history interfered with user search")
+        results.append({"calls": count, "resolved": resolved, "median_ms": round(median(samples), 2)})
+    return results
+
+
 def run_benchmark(iterations: int = 3, smoke: bool = False) -> dict[str, Any]:
     iters = 1 if smoke else max(1, iterations)
     results: list[dict[str, Any]] = []
@@ -232,12 +259,14 @@ def run_benchmark(iterations: int = 3, smoke: bool = False) -> dict[str, Any]:
             if "cursor_step" in sc:
                 row["cursor_recall"] = _verify_cursor_recall(sc["path"], sc["cursor_step"], sc["expected_step"])
             results.append(row)
+        search = _pending_search_benchmark(Path(td), iters)
 
     return {
         "python": sys.version.split()[0],
         "platform": sys.platform,
         "iterations": iters,
         "scenarios": results,
+        "pending_search": search,
     }
 
 
@@ -273,6 +302,10 @@ def main() -> int:
                 f"across **{cr['pages']} pages** with exact SHA-256 match (`lossless_verified={cr['lossless_verified']}`)."
             )
     print("\n> Build time includes capture writes for every profile. Payload byte counts cover injected hook bytes. Total session tokens and task outcomes depend on follow-up `--select`/`read_file` round-trips. On tiny sessions (Scenario 2), progressive indexing yields no size advantage and the shrink guard keeps small content inline.")
+    print("\nUser-only archive search (median ms):")
+    for row in report["pending_search"]:
+        label = "resolved" if row["resolved"] else "pending"
+        print(f"- {row['calls']} {label}: {row['median_ms']:.2f}")
     return 0
 
 

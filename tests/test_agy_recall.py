@@ -262,6 +262,7 @@ def test_fresh_checkpoint_stays_pending_until_full_catches_up() -> None:
         write_jsonl(compact, [initial, checkpoint, late_tail, next_checkpoint])
         assert run_hook_subproc(payload) == {}
         next_pending = json.loads(state_path.read_text(encoding="utf-8"))
+        assert next_pending.pop("pending_sha256") != pending["pending_sha256"]
         assert next_pending == {**committed, "pending_checkpoint": next_checkpoint["step_index"]}
 
 
@@ -643,7 +644,9 @@ def test_multi_compaction_lossless_capture_continuity() -> None:
         write_jsonl(comp_p, [*rows, *rows2])
         write_jsonl(full_p, [*rows, *rows2[:-1]])
         assert run_hook_subproc(payload) == {}
-        assert json.loads(state_path.read_text(encoding="utf-8")) == {**state_before, "pending_checkpoint": 6}
+        waiting = json.loads(state_path.read_text(encoding="utf-8"))
+        assert waiting.pop("pending_sha256")
+        assert waiting == {**state_before, "pending_checkpoint": 6}
         write_jsonl(full_p, [*rows, *rows2])
 
         r2 = run_hook_subproc(payload)
@@ -2707,6 +2710,376 @@ def test_upgrade_legacy_snapshot_deduplicates_only_verified_equivalent_views() -
             assert "Final edit" in hook_text(run_hook_subproc(payload))
 
 
+def test_long_model_reply_never_authorizes_primary_actions() -> None:
+    for first in (step(1, "PLANNER_RESPONSE", "A" * 140_000),
+                  {"step_index": 1, "metadata": {"type": "USER_INPUT"},
+                   "content": "B" * 140_000, "type": "PLANNER_RESPONSE"}):
+        with tempfile.TemporaryDirectory() as td:
+            compact, full, payload = transcript_pair(Path(td))
+            rows = [step(0, "SYSTEM_MESSAGE", "Task assignment"), first,
+                    step(2, "CHECKPOINT", "# Parent Agent Messages")]
+            for log in compact, full:
+                write_jsonl(log, rows)
+            assert "Parent Agent Assignment" in hook_text(run_hook_subproc(payload))
+            rows.append(step(3, "PLANNER_RESPONSE", "Waiting", input_tokens=450_001))
+            for log in compact, full:
+                write_jsonl(log, rows)
+            assert run_hook_subproc(payload) == {}
+            rows.append(step(4, "SYSTEM_MESSAGE",
+                             "[Notice] The conversation has been idle for 15m with background tasks or subagents still running.",
+                             source="SYSTEM"))
+            idle = {**payload, "invocationNum": 0, "initialNumSteps": 5, "lastUserInput": ""}
+            for log in compact, full:
+                write_jsonl(log, rows)
+            assert run_hook_subproc(idle) == {}
+            assert run_hook_subproc(idle, {"AGY_RECALL_IDLE_GUARD": "observe"}) == {}
+            state = json.loads(full.with_name("recall_state.json").read_bytes())
+            assert not state.get("idle_guard", {}).get("observed_count")
+            assert not state.get("idle_guard", {}).get("blocked_count")
+
+
+def test_root_conflicts_and_broadcasts_never_create_parent_instructions() -> None:
+    for worker in False, True:
+        with tempfile.TemporaryDirectory() as td:
+            compact, full, payload = transcript_pair(Path(td))
+            cid = payload["conversationId"]
+            other = "aaaaaaaa-1111-2222-3333-444444444444"
+            prefix = "[Message] timestamp=2026-12-03T01:05:00Z sender="
+            payload.update(isSubagent=worker, nestingDepth=int(worker), metadata={"rootConversationId": cid})
+            env = {"ANTIGRAVITY_ROOT_CONVERSATION_ID": other}
+            rows = [step(0, "USER_INPUT", "Monitor"),
+                    step(1, "SYSTEM_MESSAGE", f"{prefix}{cid} content=[swarm] new board message: SELF"),
+                    step(2, "SYSTEM_MESSAGE", f"{prefix}{other} content=[swarm] new board message: BOARD"),
+                    step(3, "SYSTEM_MESSAGE", f"{prefix}{cid} content=Own notification"),
+                    step(4, "SYSTEM_MESSAGE", f"{prefix}{other} content=Check packages"),
+                    step(5, "CHECKPOINT", "# Parent Agent Messages" if worker else "# User Requests")]
+            for log in compact, full:
+                write_jsonl(log, rows)
+            synth = ar._find_or_synthesize_capture(full)[0]
+            card = hook_text(run_hook_subproc(payload, env))
+            doc = json.loads(full.with_name("recall_capture_cp5.json").read_bytes())
+            assert doc["meta"]["is_subagent"] is worker
+            expected = ["Monitor"] + (["[Parent Agent Brief] Check packages"] if worker else [])
+            assert [r["text"] for r in doc["user_requests"]] == expected
+            assert "Check packages" in card
+            for bad in ("[swarm] new board message", "Own notification"):
+                assert all(bad not in str(view) for view in (synth, card, doc))
+
+
+def test_cross_batch_anonymous_results_cannot_confirm_answers_or_edits() -> None:
+    with tempfile.TemporaryDirectory(dir=str(REPO_ROOT)) as td:
+        compact, full, payload = transcript_pair(Path(td))
+        path = Path(td) / "module.py"
+        path.write_text("example\n", encoding="utf-8")
+        cmd = {"name": "run_command", "args": {"CommandLine": "python -V"}}
+        ask = {"name": "ask_question", "args": {"questions": [{"question": "Target?"}]}}
+        rows = [step(0, "USER_INPUT", "Review"), step(1, "PLANNER_RESPONSE", tool_calls=[cmd]),
+                step(2, "CHECKPOINT", "Pending command")]
+        for log in compact, full:
+            write_jsonl(log, rows)
+        assert "checkpoint=2" in hook_text(run_hook_subproc(payload))
+        rows.extend([
+            step(3, "PLANNER_RESPONSE", tool_calls=[ask]),
+            step(4, "GENERIC", "Python 3.15", status="DONE"),
+            step(5, "GENERIC", "User selected: staging", status="DONE"),
+            step(6, "PLANNER_RESPONSE", tool_calls=[cmd]),
+            step(7, "USER_INPUT", "Check the file"),
+            step(8, "PLANNER_RESPONSE", tool_calls=[{"name": "edit_file", "args": {"Path": str(path)}}]),
+            step(9, "GENERIC", "Python 3.15", status="DONE"),
+            step(10, "GENERIC", "Denied", status="ERROR"),
+            step(11, "PLANNER_RESPONSE", tool_calls=[cmd, ask]),
+            step(12, "GENERIC", "Python 3.15", status="DONE"),
+            step(13, "GENERIC", "Confirmed target", status="DONE"),
+            step(14, "CHECKPOINT", "Summary"),
+        ])
+        for log in compact, full:
+            write_jsonl(log, rows)
+        assert "checkpoint=14" in hook_text(run_hook_subproc(payload))
+        _, replay, _ = transcript_pair(Path(td) / "replay")
+        write_jsonl(replay, rows)
+        capture = json.loads(full.with_name("recall_capture_cp14.json").read_bytes())
+        for doc in capture, ar._find_or_synthesize_capture(replay)[0]:
+            assert [d["answer"] for d in doc["decisions"]] == ["Confirmed target"]
+            assert not any(f["modified"] for f in doc["files"])
+        assert not capture["meta"]["pending_results"]
+
+
+def test_numbered_read_never_expands_requested_range() -> None:
+    with tempfile.TemporaryDirectory(dir=str(REPO_ROOT)) as td:
+        _, full, _ = transcript_pair(Path(td))
+        rows = [step(0, "USER_INPUT", "Read only line 3")]
+        expected = {}
+        for i, (third, response, ranges) in enumerate([
+            ("C", "1: A", []),
+            ("C", "Showing lines 1-1 of 4\n1: A", []),
+            ("C", "Showing lines 4-4 of 4", []),
+            ("1: A", "1: A", [[3, 3]]),
+            ("C", "3: C", [[3, 3]]),
+        ]):
+            path = Path(td) / f"example{i}.txt"
+            path.write_text(f"A\nB\n{third}\nD\n", encoding="utf-8")
+            expected[path.name] = ranges
+            read = {"name": "read_file", "args": {"Path": str(path), "StartLine": 3, "EndLine": 3}}
+            rows.append(step(len(rows), "PLANNER_RESPONSE", tool_calls=[read]))
+            rows.append(step(len(rows), "GENERIC", response, status="DONE"))
+        rows.append(step(len(rows), "CHECKPOINT", "Summary"))
+        write_jsonl(full, rows)
+        synth = ar._find_or_synthesize_capture(full)[0]
+        ar.build_rehydration(full)
+        capture = json.loads(full.with_name(f"recall_capture_cp{len(rows) - 1}.json").read_bytes())
+        for doc, key in ((synth, "ranges"), (capture, "read_ranges")):
+            assert {Path(f["path"]).name: f[key] for f in doc["files"]} == expected
+
+
+def test_pending_receipt_work_scales_with_calls_not_backlog() -> None:
+    # Count actual ID comparisons and hashes, not wall time on a shared CI runner.
+    class MeteredID(str):
+        operations = 0
+
+        def __str__(self):
+            return self
+
+        def __hash__(self):
+            MeteredID.operations += 1
+            return super().__hash__()
+
+        def __eq__(self, other):
+            MeteredID.operations += 1
+            return super().__eq__(other)
+
+    def work(count: int) -> int:
+        MeteredID.operations = 0
+        pending = ar._PendingTools()
+        for i in range(count):
+            pending.start(i, [{"id": MeteredID(f"task-{i}"), "name": "run_command"}])
+        assert pending.requires_replay()
+        for i in reversed(range(count)):
+            match = pending.take({"tool_call_id": MeteredID(f"task-{i}")})
+            assert match is not None and match[0] == i
+        assert not pending.requires_replay()
+        return MeteredID.operations
+
+    # Eight times the work must not approach the 64x cost of repeated rescans.
+    small, large = work(64), work(512)
+    assert 0 < small < large <= 16 * small, (small, large)
+
+
+def test_invalid_tool_fields_do_not_hide_later_steps() -> None:
+    with tempfile.TemporaryDirectory(dir=str(REPO_ROOT)) as td:
+        compact, full, payload = transcript_pair(Path(td))
+        ask = {"name": "ask_question", "args": {"questions": [{"question": "Target?"}]}}
+        rows = [
+            step(0, "USER_INPUT", "Start"),
+            step(1, "PLANNER_RESPONSE", tool_calls=[None, ask]),
+            step(2, "GENERIC", "Not an answer", status="DONE"),
+            step(3, "GENERIC", "Staging", status="DONE"),
+            step(4, "PLANNER_RESPONSE", "Keep this text", tool_calls="[]"),
+            step(5, "PLANNER_RESPONSE", tool_calls=[{"name": "run_command", "args": "bad"}]),
+            step(6, "GENERIC", "Done", status="DONE"),
+            step(7, "USER_INPUT", "IndependentNeedle"),
+            step(8, "CHECKPOINT", "Summary"),
+        ]
+        for log in compact, full:
+            write_jsonl(log, rows)
+        args = ["--transcript", str(full), "--format", "json"]
+        for flags in (["--expand", "7"], ["--search", "IndependentNeedle", "--type", "USER"]):
+            result = run_cli_subproc([*args, *flags])
+            assert result.returncode == 0 and "IndependentNeedle" in result.stdout
+        # Structural corruption is not a JSON parse error. Keep valid siblings
+        # and the original --step body even when non-record rows are present.
+        full.write_bytes(b'null\n[]\n{"step_index":"bad"}\n' + full.read_bytes())
+        assert "IndependentNeedle" in ar.cli_expand_range(full, "1-7")
+        assert "IndependentNeedle" in ar.cli_search_archive(full, "IndependentNeedle")
+        raw = json.loads(ar.cli_read_step_paged(full, 1, fmt="json"))
+        assert "null" in raw["content"] and "ask_question" in raw["content"]
+        synth = ar._find_or_synthesize_capture(full)[0]
+        assert "injectSteps" in run_hook_subproc(payload)
+        saved = json.loads(full.with_name("recall_capture_cp8.json").read_bytes())
+        for doc in synth, saved:
+            assert [d["answer"] for d in doc["decisions"]] == ["Staging"]
+            assert doc["user_requests"][-1]["text"] == "IndependentNeedle"
+
+
+def test_ordinary_and_background_arc_selection_agree_before_and_after_capture() -> None:
+    for successes, gap in ((1, 0), (8, 0), (2, 12)):
+        with tempfile.TemporaryDirectory(dir=str(REPO_ROOT)) as td:
+            _, full, payload = transcript_pair(Path(td))
+            task = f"{payload['conversationId']}/task-1"
+            cmd = {"name": "run_command", "args": {"CommandLine": "test"}}
+            read = {"name": "read_file", "args": {"Path": str(Path(td) / "test.txt")}}
+            done = (f"[Message] timestamp=2026-12-03T01:05:00Z sender={task} "
+                    f'content=Task id "{task}" finished with result:\nCommand exited with code 7.\nTrace')
+            rows = [
+                step(0, "USER_INPUT", "Verify results"),
+                step(1, "PLANNER_RESPONSE", tool_calls=[cmd]),
+                step(2, "GENERIC", f"Tool is running as a background task with task id: {task}", status="RUNNING"),
+                step(3, "SYSTEM_MESSAGE", done),
+                step(4, "PLANNER_RESPONSE", tool_calls=[read, read] + [cmd] * successes),
+                step(5, "GENERIC", "Read OK", status="DONE"),
+                step(6, "GENERIC", "Read failed", status="ERROR"),
+            ]
+            for i in range(successes):
+                rows.append(step(len(rows), "GENERIC", f"Result {i}", status="DONE"))
+            cp = len(rows) + gap
+            rows.append(step(cp, "CHECKPOINT", "Summary"))
+            write_jsonl(full, rows)
+
+            def select() -> list[dict]:
+                page = json.loads(ar.cli_select_capture(full, ["/tool_arcs"], fmt="json"))
+                return json.loads(page["content"])["selections"][0]["value"]
+
+            replay = select()
+            expected = [3] if gap else [3, 6, *range(7, 7 + successes)][-8:]
+            assert [a["res_step"] for a in replay] == expected
+            ar.build_rehydration(full)
+            assert full.with_name(f"recall_capture_cp{cp}.json").is_file()
+            assert select() == replay
+            if successes == 8:
+                # When ordinary results age out, an earlier background failure
+                # can re-enter the last eight. Incremental and cold replay must agree.
+                compact = Path(payload["transcriptPath"])
+                write_jsonl(compact, rows)
+                assert "injectSteps" in run_hook_subproc(payload)
+                rows.append(step(cp + 12, "CHECKPOINT", "Later"))
+                for log in compact, full:
+                    write_jsonl(log, rows)
+                assert "injectSteps" in run_hook_subproc(payload)
+                _, cold, _ = transcript_pair(Path(td) / "cold")
+                write_jsonl(cold, rows)
+                expected = ar._find_or_synthesize_capture(cold)[0]["tool_arcs"]
+                assert [a["res_step"] for a in expected] == [3]
+                assert select() == expected
+
+
+def test_pending_checkpoint_cannot_follow_a_replaced_history() -> None:
+    for variant in ("user", "summary", "legacy", "same", "fresh_again"):
+        with tempfile.TemporaryDirectory() as td:
+            compact, full, payload = transcript_pair(Path(td))
+            rows = [step(0, "USER_INPUT", "Alpha"), step(1, "CHECKPOINT", "Summary")]
+            write_jsonl(compact, rows)
+            write_jsonl(full, rows[:1])
+            assert run_hook_subproc(payload) == {}
+            state = full.with_name("recall_state.json")
+            waiting = json.loads(state.read_bytes())
+            assert waiting["pending_checkpoint"] == 1
+            if variant == "legacy":
+                waiting.pop("pending_sha256", None)
+                state.write_bytes(json.dumps(waiting).encode())
+            if variant in ("user", "fresh_again"):
+                rows[0]["content"] = "Beta"
+            if variant == "summary":
+                rows[1]["content"] = "Different"
+            if variant == "fresh_again":
+                write_jsonl(compact, rows)
+                assert run_hook_subproc(payload) == {}
+            rows.extend(step(i, "PLANNER_RESPONSE", "tail") for i in range(2, 11))
+            compact.write_bytes(b"".join(json.dumps(r, sort_keys=True).encode() + b"\n" for r in rows))
+            write_jsonl(full, rows)
+            reply = run_hook_subproc(payload)
+            if variant in ("same", "fresh_again"):
+                assert rows[0]["content"] in hook_text(reply)
+            else:
+                assert reply == {} and not full.with_name("recall_capture_cp1.json").exists()
+            assert run_hook_subproc(payload) == {}
+
+
+def test_cli_uses_latest_available_checkpoint_not_file_time() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        compact, full, payload = transcript_pair(Path(td))
+        rows = []
+        for i, label in enumerate(("Alpha", "Beta", "Gamma")):
+            rows.extend([step(2 * i, "USER_INPUT", label), step(2 * i + 1, "CHECKPOINT", "Summary")])
+            for log in compact, full:
+                write_jsonl(log, rows)
+            if i < 2:
+                assert label in hook_text(run_hook_subproc(payload))
+        cp1 = full.with_name("recall_capture_cp1.json")
+        os.utime(cp1, (2000000000, 2000000000))
+        pin = hashlib.sha256(cp1.read_bytes()).hexdigest()
+        blocked = full.with_name("recall_capture_cp5.json.tmp")
+        blocked.mkdir()
+        assert run_hook_subproc(payload) == {}
+        args = ["--transcript", str(full), "--select", "/user_requests", "--format", "json"]
+        page = json.loads(run_cli_subproc(args).stdout)
+        assert page["capture_file"].endswith("cp3.json") and "Beta" in page["content"]
+        assert json.loads(ar.cli_list_capture(full, fmt="json"))["capture_file"] == page["capture_file"]
+        assert "Beta" not in json.loads(run_cli_subproc([*args, "--capture-sha256", pin]).stdout)["content"]
+        blocked.rmdir()
+        assert "Gamma" in hook_text(run_hook_subproc(payload))
+        assert "Gamma" in run_cli_subproc(args).stdout
+
+
+def _seed_pre_digest_snapshot(full: Path, checkpoint: int) -> None:
+    state = full.with_name("recall_state.json")
+    cap = full.with_name(f"recall_capture_cp{checkpoint}.json")
+    data, doc = json.loads(state.read_bytes()), json.loads(cap.read_bytes())
+    data["sealed_cache"].pop("history_sha256")
+    doc["meta"].pop("history_sha256")
+    doc["meta"].pop("result_matching_revision", None)
+    cap.write_bytes(json.dumps(doc).encode())
+    data["sealed_cache"]["capture_sha256"] = hashlib.sha256(cap.read_bytes()).hexdigest()
+    state.write_bytes(json.dumps(data).encode())
+
+
+def test_legacy_rewrite_of_both_logs_preserves_real_plan_changes() -> None:
+    for changed, escaped in ((True, False), (False, False), (False, True)):
+        with tempfile.TemporaryDirectory() as td:
+            compact, full, payload = transcript_pair(Path(td))
+            rows = [step(0, "USER_INPUT", "开始"), step(1, "PLANNER_RESPONSE", "Plan A"),
+                    step(2, "CHECKPOINT", "Summary")]
+            for log in compact, full:
+                if escaped:
+                    log.write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in rows))
+                else:
+                    write_jsonl(log, rows)
+            assert "Plan A" in hook_text(run_hook_subproc(payload))
+            _seed_pre_digest_snapshot(full, 2)
+            if changed:
+                rows[1]["content"] = "Plan B"
+            for log in compact, full:
+                log.write_bytes(b"".join(json.dumps(row, sort_keys=True).encode() + b"\n" for row in rows))
+            reply = run_hook_subproc(payload)
+            if changed:
+                assert "injectSteps" in reply and "Plan B" in hook_text(reply)
+            else:
+                assert reply == {}
+            assert run_hook_subproc(payload) == {}
+
+
+def test_legacy_migration_does_not_resend_for_disk_profile_or_failed_commit() -> None:
+    for variant in ("disk", "profile", "state"):
+        with tempfile.TemporaryDirectory(dir=str(REPO_ROOT)) as td:
+            compact, full, payload = transcript_pair(Path(td))
+            path = Path(td) / "report.txt"
+            path.write_text("Before\n", encoding="utf-8")
+            rows = [step(0, "USER_INPUT", "Inspect"),
+                    step(1, "PLANNER_RESPONSE", tool_calls=[{"name": "read_file", "args": {"Path": str(path)}}]),
+                    step(2, "GENERIC", "1: Before", status="DONE"), step(3, "CHECKPOINT", "Summary")]
+            for log in compact, full:
+                write_jsonl(log, rows)
+            assert "checkpoint=3" in hook_text(run_hook_subproc(payload))
+            _seed_pre_digest_snapshot(full, 3)
+            cap = full.with_name("recall_capture_cp3.json")
+            old = cap.read_bytes()
+            full.write_bytes(b"".join(json.dumps(r, sort_keys=True).encode() + b"\n" for r in rows))
+            if variant == "disk":
+                path.write_text("After\n", encoding="utf-8")
+            env = {"AGY_RECALL_PROFILE": "full"} if variant == "profile" else {}
+            if variant == "state":
+                blocked = full.with_name("recall_state.json.tmp")
+                blocked.mkdir()
+                assert run_hook_subproc(payload) == {} and cap.read_bytes() == old
+                blocked.rmdir()
+            assert run_hook_subproc(payload, env) == {}
+            assert run_hook_subproc(payload, env) == {}
+            doc = json.loads(cap.read_bytes())
+            assert doc["meta"]["history_sha256"]
+            if variant == "disk":
+                assert doc["files"][0]["read_ranges"] == []
+            if variant == "profile":
+                assert doc["meta"]["profile"] == "full"
+
+
 if __name__ == "__main__":
     test_utf8_and_anchor_first_packing()
     test_safe_markdown_fence_no_breakout()
@@ -2768,4 +3141,15 @@ if __name__ == "__main__":
     test_malformed_line_before_checkpoint_recovers_then_invalidates()
     test_cli_prefers_published_snapshot_while_state_write_pending()
     test_upgrade_legacy_snapshot_deduplicates_only_verified_equivalent_views()
-    print("OK: all agy-recall functional & regression tests passed (60 checks).")
+    test_long_model_reply_never_authorizes_primary_actions()
+    test_root_conflicts_and_broadcasts_never_create_parent_instructions()
+    test_cross_batch_anonymous_results_cannot_confirm_answers_or_edits()
+    test_numbered_read_never_expands_requested_range()
+    test_pending_receipt_work_scales_with_calls_not_backlog()
+    test_invalid_tool_fields_do_not_hide_later_steps()
+    test_ordinary_and_background_arc_selection_agree_before_and_after_capture()
+    test_pending_checkpoint_cannot_follow_a_replaced_history()
+    test_cli_uses_latest_available_checkpoint_not_file_time()
+    test_legacy_rewrite_of_both_logs_preserves_real_plan_changes()
+    test_legacy_migration_does_not_resend_for_disk_profile_or_failed_commit()
+    print("OK: all agy-recall functional & regression tests passed (71 checks).")
