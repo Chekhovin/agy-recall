@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agy-recall — Antigravity PreInvocation hook + on-demand archive recall CLI (v4.2.1).
+"""agy-recall — Antigravity PreInvocation hook + on-demand archive recall CLI (v4.2.2).
 
 Lossless post-compaction state rehydration, cross-/fork lineage resolution, immutable
 checkpoint captures, LoopX-inspired progressive opening + unread file coverage maps,
@@ -218,8 +218,9 @@ FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n", re.S)
 ALWAYS_ON_RE = re.compile(r"^\s*trigger\s*:\s*always_on\s*$", re.M)
 SKILL_NAME_RE = re.compile(r"^\s*name\s*:\s*([^\r\n#]+)", re.M)
 TOOL_TS_HEADER_RE = re.compile(
-    r"\A(?:Created At:\s*[^\n]+\n)?(?:Completed At:\s*[^\n]+\n)?(?:Command exited with code (\d+)\.\n+)?(?:Command output:\n)?",
-    re.S,
+    r"\A(?:Created At:[^\r\n]*\r?\n)?(?:Completed At:[^\r\n]*\r?\n)?"
+    r"(?:Command exited with code (-?\d+)\.[ \t]*(?:(?:\r?\n)+|\Z))?"
+    r"(?:Command output:[ \t]*(?:\r?\n|\Z))?"
 )
 OUTER_SYSTEM_MSG_RE = re.compile(
     r"\A\[Message\][ \t]+timestamp=\S+[ \t]+sender=(\S+)(?:[ \t]+priority=\S+)?[ \t]+content=(.*)",
@@ -252,7 +253,7 @@ READ_WINDOW_RE = re.compile(
     r"^Showing lines (\d+)-(\d+) of (\d+)(?:\s*(?:\([^)\r\n]*\)|\[[^\]\r\n]*\]))?$",
     re.I,
 )
-READ_NUMBERED_LINE_RE = re.compile(r"^\d+:\s")
+READ_NUMBERED_LINE_RE = re.compile(r"^\d+:(?:[ \t]|$)")
 READ_FAILURE_RE = re.compile(
     r"^(?:\[Errno\s+-?\d+\]\s*|Encountered error\b|Error:|Error reading\b|OSError:|IOError:|PermissionError:|IsADirectoryError(?::|\s*$)|"
     r"FileNotFoundError(?::|\s*$)|Traceback \(most recent call last\):|tool call denied\b|"
@@ -286,6 +287,8 @@ class FileTouch:
     last_modified_step: int = -1
     read_file_sha256: str = ""
     read_file_bytes: int = 0
+    # Replay-local ordering for late write receipts; unresolved calls force replay.
+    read_steps: dict[tuple[int, int], int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -629,14 +632,21 @@ def parse_outer_system_message(scontent: str) -> tuple[str, str] | None:
     return (match.group(1), match.group(2)) if match else None
 
 
-def _task_completion(sender: str, body: str) -> tuple[str, str] | None:
+def _tool_status(content: str, status: str) -> str:
+    """Only trust an exit code in the leading command envelope, never the output."""
+    header = TOOL_TS_HEADER_RE.match(content)
+    if header and header.group(1) not in (None, "0"):
+        return "ERROR"
+    return status
+
+
+def _task_completion(sender: str, body: str, status: str = "") -> tuple[str, str] | None:
     """Use the same task identity and exit status in captures, search and expansion."""
     match = BG_TASK_DONE_RE.match(body.strip()) if re.search(r"/task-\d+\Z", sender) else None
     if not match or sender != match.group(1):
         return None
     result = re.sub(r"\n+Log:\s+file://[^\n]+\s*\Z", "", match.group(2)).strip()
-    code = TOOL_TS_HEADER_RE.match(result + "\n")
-    return result, "ERROR" if code and code.group(1) not in (None, "0") else "DONE"
+    return result, _tool_status(result, "ERROR" if status == "ERROR" else "DONE")
 
 
 def _system_message_first_line(content: str) -> str:
@@ -1207,25 +1217,25 @@ def read_first_step_info(jsonl_path: Path) -> tuple[int, float | None] | None:
 
 
 def detect_subagent_transcript(jsonl_path: Path) -> bool:
-    """Fast heuristic on first ~12 lines: true when session starts as a subagent/worker (no USER_INPUT)."""
+    """Fallback for hosts without role metadata. Bound I/O, not the number of startup notices."""
     try:
-        saw_user = False
         saw_sys_or_ephem = False
+        remaining = 128 * 1024
         with open(jsonl_path, "rb") as f:
-            for _ in range(12):
-                raw = f.readline()
-                if not raw:
+            while remaining:
+                raw = f.readline(remaining + 1)
+                if not raw or len(raw) > remaining:
                     break
+                remaining -= len(raw)
                 if not raw.strip():
                     continue
                 obj = json.loads(raw.decode("utf-8", "replace"))
-                stype = obj.get("type")
+                stype = obj.get("type") if isinstance(obj, dict) else None
                 if stype == "USER_INPUT":
-                    saw_user = True
-                    break
+                    return False
                 if stype in ("SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE"):
                     saw_sys_or_ephem = True
-        return (not saw_user) and saw_sys_or_ephem
+        return saw_sys_or_ephem
     except (OSError, json.JSONDecodeError):
         return False
 
@@ -1814,6 +1824,7 @@ def _read_snapshot_matches(touch: FileTouch, raw: bytes) -> bool:
 
 def _clear_read_coverage(touch: FileTouch) -> None:
     touch.ranges.clear()
+    touch.read_steps.clear()
     touch.has_full_read = False
     touch.read_file_sha256 = ""
     touch.read_file_bytes = 0
@@ -1860,7 +1871,7 @@ def _is_successful_read_result(status: str, content: str) -> bool:
     return not READ_FAILURE_RE.search(first_line)
 
 
-def _record_read(touch: FileTouch, start: int | None, end: int | None, content: str) -> None:
+def _record_read(touch: FileTouch, start: int | None, end: int | None, content: str, call_step: int) -> None:
     try:
         raw = Path(touch.path).read_bytes()
         lines = raw.decode("utf-8").splitlines()
@@ -1878,12 +1889,19 @@ def _record_read(touch: FileTouch, start: int | None, end: int | None, content: 
         first = start or 1
         last = end or len(lines)
         reported_total = len(lines)
+        # In raw output, leading blank lines can belong to the file.
+        # The trimmed view is only for recognizing host headers and errors.
+        if not READ_NUMBERED_LINE_RE.match(body[0].lstrip()):
+            original = content.splitlines()
+            prefix = original[:len(original) - len(body)]
+            header_end = max((i + 1 for i, line in enumerate(prefix) if line.strip()), default=0)
+            body = original[header_end:]
 
     # A live file may have changed *before* the first replay. Never use its
     # current length to fill in content absent from the historical response.
     if body:
         if READ_NUMBERED_LINE_RE.match(body[0].lstrip()):
-            numbered = [re.fullmatch(r"\s*(\d+):[ \t](.*)", line) for line in body]
+            numbered = [re.fullmatch(r"\s*(\d+):(?:[ \t](.*))?", line) for line in body]
             if not all(numbered):
                 return
             first_number = int(numbered[0].group(1))
@@ -1891,7 +1909,7 @@ def _record_read(touch: FileTouch, start: int | None, end: int | None, content: 
                 first = first_number
             if any(int(match.group(1)) != first + i for i, match in enumerate(numbered)):
                 return
-            body = [match.group(2) for match in numbered]
+            body = [match.group(2) or "" for match in numbered]
         actual_last = first + len(body) - 1
         if actual_last > last or first < 1 or body != lines[first - 1:actual_last]:
             return
@@ -1903,6 +1921,7 @@ def _record_read(touch: FileTouch, start: int | None, end: int | None, content: 
     if not _read_snapshot_matches(touch, raw):
         _clear_read_coverage(touch)
     touch.ranges.append((first, last))
+    touch.read_steps[(first, last)] = max(call_step, touch.read_steps.get((first, last), -1))
     touch.has_full_read = (first == 1 and last == reported_total == len(lines))
     if raw:
         touch.read_file_sha256 = hashlib.sha256(raw).hexdigest()
@@ -1920,12 +1939,14 @@ def _generic_tool_index(obj: dict[str, Any], pending: deque[tuple[int, str]]) ->
                 pending.remove(item)
                 return item[0]
         return None
-    # Positional fallback is only valid for calls which also lack an ID.
-    for item in pending:
-        if not item[1]:
-            pending.remove(item)
-            return item[0]
-    return None
+    # If a named call is outstanding, an anonymous reply could belong to
+    # either kind of call. Do not let a later reply shift into its slot.
+    if any(name for _, name in pending):
+        named = [item for item in pending if item[1]]
+        pending.clear()
+        pending.extend(named)
+        return None
+    return pending.popleft()[0]
 
 
 def _tool_result_slots(tool_calls: list[dict[str, Any]]) -> deque[tuple[int, str]]:
@@ -1933,13 +1954,51 @@ def _tool_result_slots(tool_calls: list[dict[str, Any]]) -> deque[tuple[int, str
                  for i, call in enumerate(tool_calls))
 
 
+class _PendingTools:
+    """Only named calls survive turn boundaries. Never match across fork segments."""
+
+    def __init__(self) -> None:
+        self.step = -1
+        self.calls: list[dict[str, Any]] = []
+        self.slots: deque[tuple[int, str]] = deque()
+        self.late: dict[str, tuple[int, dict[str, Any]]] = {}
+
+    def start(self, step: int, calls: list[dict[str, Any]]) -> None:
+        for i, ident in self.slots:
+            if ident:
+                self.late[ident] = (self.step, self.calls[i])
+        self.step, self.calls = step, calls
+        self.slots = _tool_result_slots(calls)
+
+    def take(self, obj: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+        ident = obj.get("tool_call_id") or obj.get("toolCallId")
+        if ident and str(ident) in self.late:
+            return self.late.pop(str(ident))
+        idx = _generic_tool_index(obj, self.slots)
+        return (self.step, self.calls[idx]) if idx is not None else None
+
+    def requires_replay(self) -> bool:
+        relevant = {"ask_question", "edit_file", "write_file", "read_file", "send_message"}
+        return (any(self.calls[i].get("name") in relevant for i, _ in self.slots)
+                or any(call.get("name") in relevant for _, call in self.late.values()))
+
+
 def _record_confirmed_result(
     call: dict[str, Any], call_step: int, res_step: int, content: str,
-    decisions: list[dict[str, Any]], files: dict[str, FileTouch],
+    decisions: list[dict[str, Any]], files: dict[str, FileTouch], status: str,
 ) -> str | None:
-    """Apply a matched DONE result; return the path of a confirmed write."""
+    """Apply a matched result; return the path of a confirmed write."""
     name = call.get("name")
     args = call.get("args") or {}
+    if name == "read_file":
+        path = str(args.get("Path") or "").strip().strip('"')
+        ft = files.get(norm_path_key(path))
+        if ft and ft.last_modified_step <= call_step and _is_successful_read_result(status, content):
+            _record_read(ft, _parse_pos_int(args.get("StartLine")), _parse_pos_int(args.get("EndLine")),
+                         content, call_step)
+        return None
+    if status != "DONE":
+        return None
     if name == "ask_question":
         questions = [norm_ws_text(str(q["question"])) for q in args.get("questions") or []
                      if isinstance(q, dict) and q.get("question")]
@@ -1956,9 +2015,14 @@ def _record_confirmed_result(
     if not is_brain_root_artifact(path) and not is_skill_or_spec(path):
         ft = files.setdefault(norm_path_key(path), FileTouch(
             path=path, last_step=call_step, is_dep=is_dep_path(path), is_scratch=is_scratch_path(path)))
-        _clear_read_coverage(ft)
+        if ft.last_modified_step > call_step:
+            return None
+        ft.ranges = [r for r in ft.ranges if ft.read_steps.get(r, -1) > call_step]
+        if not ft.ranges:
+            _clear_read_coverage(ft)
         ft.modified = True
-        ft.last_step = ft.last_modified_step = call_step
+        ft.last_step = max(ft.last_step, call_step)
+        ft.last_modified_step = call_step
         ft.via_cmd = False
         anchor = select_best_edit_anchor(str(args.get("Replacement") or args.get("Target") or ""))
         if anchor:
@@ -2129,9 +2193,10 @@ def _locate_checkpoint_and_guard(full_path: Path, up_to_checkpoint_step: int | N
     return checkpoints, cp_contents.get(target_cp, ""), (target_cp in already_rehydrated_after)
 
 
-def _prefix_digest_up_to(full_path: Path, byte_limit: int) -> str | None:
+def _prefix_digest_up_to(full_path: Path, byte_limit: int, checkpoint: int) -> str | None:
+    """Verify the boundary too: late rows can follow an unchanged saved prefix."""
     try:
-        if byte_limit <= 0 or full_path.stat().st_size < byte_limit:
+        if byte_limit < 0 or full_path.stat().st_size <= byte_limit:
             return None
         h = hashlib.sha256()
         rem = byte_limit
@@ -2142,22 +2207,30 @@ def _prefix_digest_up_to(full_path: Path, byte_limit: int) -> str | None:
                     return None
                 h.update(chunk)
                 rem -= len(chunk)
-        return h.hexdigest()
-    except OSError:
+            for raw in fb:
+                if not raw.strip():
+                    continue
+                record = json.loads(raw)
+                if (isinstance(record, dict) and record.get("type") == "CHECKPOINT"
+                        and record.get("step_index") == checkpoint):
+                    return h.hexdigest()
+                break
+    except (OSError, ValueError):
         return None
+    return None
 
 
 CAPTURE_FILENAME_RE = re.compile(r"^recall_capture_cp(\d+)\.json$")
 
 
-def _capture_sort_key(path: Path) -> tuple[int, float]:
+def _capture_sort_key(path: Path) -> tuple[int, int]:
     m = CAPTURE_FILENAME_RE.match(path.name)
     cp_num = int(m.group(1)) if m else -1
     try:
-        mt = path.stat().st_mtime
+        mt = path.stat().st_mtime_ns
     except OSError:
-        mt = 0.0
-    return cp_num, mt
+        mt = 0
+    return mt, cp_num
 
 
 def _capture_path_for_cp(full_path: Path, target_cp: int) -> Path:
@@ -2173,13 +2246,15 @@ def _write_immutable_capture(full_path: Path, target_cp: int, capture_doc: dict[
         tmp_path = cap_path.with_suffix(".json.tmp")
         tmp_path.write_bytes(raw)
         os.replace(tmp_path, cap_path)
-        # Keep only the latest MAX_KEPT_CAPTURES capture snapshots per session (ordered by checkpoint number, then mtime).
+        # A rewind can publish a lower checkpoint than every retained snapshot.
+        # Never include the current publication among cleanup candidates.
         existing = sorted(
-            full_path.parent.glob("recall_capture_cp*.json"),
+            (p for p in full_path.parent.glob("recall_capture_cp*.json")
+             if p != cap_path and CAPTURE_FILENAME_RE.fullmatch(p.name)),
             key=_capture_sort_key,
             reverse=True,
         )
-        for old_p in existing[MAX_KEPT_CAPTURES:]:
+        for old_p in existing[MAX_KEPT_CAPTURES - 1:]:
             try:
                 old_p.unlink()
             except OSError:
@@ -2232,7 +2307,7 @@ def _load_previous_capture_if_verified(
                 meta = doc.get("meta") or {}
                 # Pre-fix v2 snapshots may contain unconfirmed writes/answers.
                 # An unfinished call also needs its original result slots replayed.
-                if meta.get("pending_results") is not False:
+                if meta.get("pending_results") is not False or not meta.get("history_sha256"):
                     return None
                 if meta.get("conversation_id") != cur_cid:
                     return None
@@ -2240,7 +2315,8 @@ def _load_previous_capture_if_verified(
                 if isinstance(saved_lineage, list) and saved_lineage[:-1] != segments[:-1]:
                     return None
                 if (type(prefix_bytes) is not int or not isinstance(prefix_sha, str) or not prefix_sha
-                        or _prefix_digest_up_to(full_path, prefix_bytes) != prefix_sha):
+                        or meta.get("checkpoint") != up_to + 1
+                        or _prefix_digest_up_to(full_path, prefix_bytes, up_to + 1) != prefix_sha):
                     return None
                 return {"kind": "capture", "up_to_step": up_to, "doc": doc}
             except (OSError, ValueError, AttributeError):
@@ -2382,11 +2458,7 @@ def build_rehydration(
 
     dialogue_raw: list[tuple[int, str, str, str]] = []  # (step_idx, role, rendered_entry, raw_text)
     pending_subagent_spawns: list[tuple[int, str, str, str]] = []
-    pending_calls: list[dict[str, Any]] = []
     pending_tools: list[str] = []
-    result_slots: deque[tuple[int, str]] = deque()
-    pending_reads: dict[int, tuple[FileTouch, int | None, int | None, int]] = {}
-    pending_send_messages: dict[int, tuple[str, int]] = {}
     last_call_step = -1
     last_call_sig = ""
     last_tool_calls_meta: list[str] = []
@@ -2396,6 +2468,7 @@ def build_rehydration(
     next_ep_id = (episodes[-1].ep_id + 1) if episodes else 1
     seen_basenames: dict[str, dict[str, str]] = {}
     prefix_bytes_at_cp = 0
+    history = hashlib.sha256()
 
     def _ep_file_label(path_str: str) -> str:
         base = os.path.basename(path_str)
@@ -2425,9 +2498,7 @@ def build_rehydration(
             cur_ep = None
 
     for seg_idx, seg in enumerate(segments):
-        result_slots.clear()
-        pending_reads.clear()
-        pending_send_messages.clear()
+        results = _PendingTools()
         seg_path = Path(seg["path"])
         seg_min = max(int(seg["min_step"]), sealed_step + 1)
         seg_max = min(int(seg["max_step"]), target_cp - 1)
@@ -2455,6 +2526,9 @@ def build_rehydration(
                 step_idx = obj.get("step_index", -1)
                 if is_last_seg and step_idx <= seg_max:
                     prefix_bytes_at_cp = fb.tell()
+                    # Distinguish a content edit from a JSONL formatting change.
+                    history.update(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("ascii"))
+                    history.update(b"\n")
                 if step_idx < seg_min:
                     continue
                 if step_idx > seg_max:
@@ -2471,23 +2545,18 @@ def build_rehydration(
                         dialogue_raw.append((step_idx, "user", f"[Step {step_idx} | User]:\n{utext}", utext))
                     pending_tools.clear()
                     last_tool_calls_meta.clear()
-                    result_slots.clear()
-                    pending_reads.clear()
-                    pending_send_messages.clear()
+                    results.start(step_idx, [])
                 elif stype == "PLANNER_RESPONSE":
                     _ensure_ep(step_idx)
                     tcs = obj.get("tool_calls") or []
                     last_tool_calls_meta = [str(tc.get("name") or "?") for tc in tcs]
                     if tcs:
-                        pending_calls = tcs
-                        result_slots = _tool_result_slots(tcs)
-                        pending_reads.clear()
-                        pending_send_messages.clear()
+                        results.start(step_idx, tcs)
                         sig = summarize_tool_calls(tcs)
                         pending_tools.append(sig)
                         last_call_step = step_idx
                         last_call_sig = sig
-                        for tool_idx, tc in enumerate(tcs):
+                        for tc in tcs:
                             tname = str(tc.get("name") or "")
                             args = tc.get("args") or {}
                             if tname == "invoke_subagent":
@@ -2510,12 +2579,8 @@ def build_rehydration(
                                     if cur_ep is not None:
                                         cur_ep.importance += 15
                                         cur_ep.subagents.append(f"swarm:{wname}")
-                            elif tname in ("ask_question", "edit_file", "write_file"):
+                            elif tname in ("ask_question", "edit_file", "write_file", "send_message"):
                                 continue  # update decisions and file metadata only after success
-                            elif tname == "send_message":
-                                rec = str(args.get("Recipient") or "").strip()
-                                if rec:
-                                    pending_send_messages[tool_idx] = (rec, step_idx)
                             elif tname == "run_command":
                                 cmd_str = str(args.get("CommandLine") or "")
                                 if "git commit" in cmd_str and cur_ep is not None:
@@ -2562,9 +2627,6 @@ def build_rehydration(
                                     ft.via_cmd = False
                                     if cur_ep is not None and flabel not in cur_ep.ref_files and flabel not in cur_ep.mod_files:
                                         cur_ep.ref_files.append(flabel)
-                                    pending_reads[tool_idx] = (
-                                        ft, _parse_pos_int(args.get("StartLine")), _parse_pos_int(args.get("EndLine")), step_idx,
-                                    )
                     mcontent = str(obj.get("content") or "").strip()
                     if mcontent:
                         tool_prefix = ""
@@ -2580,34 +2642,30 @@ def build_rehydration(
                 elif stype == "GENERIC":
                     _ensure_ep(step_idx)
                     gcontent = str(obj.get("content") or "")
-                    status_str = str(obj.get("status") or "")
-                    tool_idx = _generic_tool_index(obj, result_slots) if status_str != "RUNNING" or BG_TASK_ID_RE.search(gcontent) else None
-                    if tool_idx is not None:
-                        if status_str == "DONE":
-                            before = len(decisions)
-                            written = _record_confirmed_result(
-                                pending_calls[tool_idx], last_call_step, step_idx, gcontent, decisions, file_touches)
-                            if written:
-                                key = norm_path_key(written)
-                                if is_brain_root_artifact(written):
-                                    artifact_touches[key] = (written, last_call_step)
-                                elif is_skill_or_spec(written):
-                                    skill_touches[key] = (written, last_call_step)
-                                elif cur_ep is not None:
-                                    cur_ep.importance += 25
-                                    label = _ep_file_label(written)
-                                    if label not in cur_ep.mod_files:
-                                        cur_ep.mod_files.append(label)
-                            if len(decisions) > before and cur_ep is not None:
-                                cur_ep.importance += 20
-                        read = pending_reads.pop(tool_idx, None)
-                        sent = pending_send_messages.pop(tool_idx, None)
-                        if read and _is_successful_read_result(status_str, gcontent):
-                            ft, start, end, call_step = read
-                            if ft.last_modified_step <= call_step:
-                                _record_read(ft, start, end, gcontent)
-                        if status_str == "DONE" and sent:
-                            recipient, call_step = sent
+                    status_str = _tool_status(gcontent, str(obj.get("status") or ""))
+                    matched = results.take(obj) if status_str != "RUNNING" or BG_TASK_ID_RE.search(gcontent) else None
+                    call_step, call_sig = last_call_step, last_call_sig
+                    if matched:
+                        call_step, call = matched
+                        call_sig = summarize_tool_calls([call])
+                        before = len(decisions)
+                        written = _record_confirmed_result(
+                            call, call_step, step_idx, gcontent, decisions, file_touches, status_str)
+                        if written:
+                            key = norm_path_key(written)
+                            if is_brain_root_artifact(written) or is_skill_or_spec(written):
+                                touches = artifact_touches if is_brain_root_artifact(written) else skill_touches
+                                if key not in touches or touches[key][1] <= call_step:
+                                    touches[key] = (written, call_step)
+                            elif cur_ep is not None:
+                                cur_ep.importance += 25
+                                label = _ep_file_label(written)
+                                if label not in cur_ep.mod_files:
+                                    cur_ep.mod_files.append(label)
+                        if len(decisions) > before and cur_ep is not None:
+                            cur_ep.importance += 20
+                        if status_str == "DONE" and call.get("name") == "send_message":
+                            recipient = str((call.get("args") or {}).get("Recipient") or "").strip()
                             agent = subagents.get(recipient)
                             if agent and agent.last_step <= call_step:
                                 agent.last_step = call_step
@@ -2631,11 +2689,12 @@ def build_rehydration(
                     m_task = BG_TASK_ID_RE.search(gcontent) if status_str == "RUNNING" else None
                     if m_task:
                         tid = m_task.group(1)
-                        open_bg_tasks[tid] = _make_tool_arc(last_call_step, step_idx, last_call_sig, status_str, gcontent, tid)
+                        open_bg_tasks[tid] = _make_tool_arc(call_step, step_idx, call_sig, status_str, gcontent, tid)
                     elif status_str != "RUNNING" and is_last_seg and step_idx >= max(seg_min, target_cp - 10):
-                        only_reads = bool(last_tool_calls_meta) and all(n == "read_file" for n in last_tool_calls_meta)
-                        if gcontent and (status_str == "ERROR" or not only_reads):
-                            recent_tool_arcs.append(_make_tool_arc(last_call_step, step_idx, last_call_sig, status_str, gcontent))
+                        only_reads = matched[1].get("name") == "read_file" if matched else (
+                            bool(last_tool_calls_meta) and all(n == "read_file" for n in last_tool_calls_meta))
+                        if status_str == "ERROR" or (gcontent and not only_reads):
+                            recent_tool_arcs.append(_make_tool_arc(call_step, step_idx, call_sig, status_str, gcontent))
                 elif stype == "SYSTEM_MESSAGE":
                     scontent = str(obj.get("content") or "")
                     if is_recall_system_msg(scontent) or is_nudge_system_msg(scontent):
@@ -2643,7 +2702,7 @@ def build_rehydration(
                     outer = parse_outer_system_message(scontent)
                     sender_id, reply_body = outer if outer else ("", "")
                     reply_body = reply_body.strip()
-                    completion = _task_completion(sender_id, reply_body)
+                    completion = _task_completion(sender_id, reply_body, str(obj.get("status") or ""))
                     if completion:
                         res_body, new_status = completion
                         arc = open_bg_tasks.pop(sender_id, None)
@@ -2763,7 +2822,9 @@ def build_rehydration(
         [*recent_tool_arcs[-8:], *open_bg_tasks.values()], key=lambda a: a["res_step"]
     )
 
-    prefix_sha = _prefix_digest_up_to(full_path, prefix_bytes_at_cp) if prefix_bytes_at_cp > 0 else None
+    prefix_sha = _prefix_digest_up_to(full_path, prefix_bytes_at_cp, target_cp)
+    if not prefix_sha:
+        return None
     capture_doc: dict[str, Any] = {
         "schema_version": CAPTURE_SCHEMA_VERSION,
         "meta": {
@@ -2775,9 +2836,8 @@ def build_rehydration(
             "transcript_path": str(full_path),
             "transcript_prefix_bytes": prefix_bytes_at_cp,
             "transcript_prefix_sha256": prefix_sha,
-            "pending_results": any(pending_calls[i].get("name") in
-                                   ("ask_question", "edit_file", "write_file", "read_file")
-                                   for i, _ in result_slots),
+            "history_sha256": history.hexdigest(),
+            "pending_results": results.requires_replay(),
             "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         },
         "user_requests": [
@@ -2945,7 +3005,7 @@ def build_rehydration(
             arc["output"], min(BUDGET_SINGLE_TOOL_BYTES, rem_b - 120),
             head_ratio=0.35, marker="... [tool output middle omitted] ...",
         )
-        if cleaned:
+        if cleaned or gstatus == "ERROR":
             st_parts = []
             if gstatus and gstatus != "DONE":
                 st_parts.append(gstatus)
@@ -3290,6 +3350,7 @@ def build_rehydration(
         "capture_sha256": cap_sha,
         "prefix_bytes": prefix_bytes_at_cp,
         "prefix_sha256": prefix_sha,
+        "history_sha256": history.hexdigest(),
     }
 
     return full_msg, {
@@ -3339,6 +3400,13 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
         key=_capture_sort_key,
         reverse=True,
     )
+    if not expected_sha256 and len(captures) > 1:
+        state, _ = _read_hook_state(full_path.with_name("recall_state.json"))
+        current = state.get("last_rehydrated_checkpoint")
+        if current is not None:
+            active = _capture_path_for_cp(full_path, current)
+            if active in captures:
+                captures = [active]
     for capture in captures if expected_sha256 else captures[:1]:
         try:
             doc, actual_sha = _load_verified_capture(capture, expected_sha256=expected_sha256)
@@ -3350,8 +3418,8 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
         prefix_bytes = meta.get("transcript_prefix_bytes")
         # Only compare against the full log, not a compact-only CLI fallback.
         if (full_path.name == "transcript_full.jsonl" and type(prefix_bytes) is int
-                and prefix_bytes > 0 and meta.get("transcript_prefix_sha256")
-                and _prefix_digest_up_to(full_path, prefix_bytes) != meta["transcript_prefix_sha256"]):
+                and meta.get("transcript_prefix_sha256")
+                and _prefix_digest_up_to(full_path, prefix_bytes, meta.get("checkpoint")) != meta["transcript_prefix_sha256"]):
             if expected_sha256:
                 raise ValueError("Pinned capture belongs to a different transcript revision")
             break  # No valid current snapshot: synthesize from the rewritten history.
@@ -3376,8 +3444,7 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
         sp = Path(seg["path"])
         if not sp.is_file():
             continue
-        result_slots: deque[tuple[int, str]] = deque()
-        pending_reads: dict[int, tuple[FileTouch, int | None, int | None]] = {}
+        results = _PendingTools()
         smin, smax = int(seg["min_step"]), int(seg["max_step"])
         is_anc = seg["cid"] != cur_cid
         with open(sp, "r", encoding="utf-8", errors="replace") as f:
@@ -3395,8 +3462,7 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
                     break
                 stype = obj.get("type")
                 if stype == "USER_INPUT":
-                    result_slots.clear()
-                    pending_reads.clear()
+                    results.start(sidx, [])
                     ut = extract_user_text(str(obj.get("content") or ""))
                     if ut:
                         if cur_ep is not None:
@@ -3411,12 +3477,10 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
                 elif stype == "PLANNER_RESPONSE":
                     tcs = obj.get("tool_calls") or []
                     if tcs:
-                        pending_calls = tcs
-                        result_slots = _tool_result_slots(tcs)
-                        pending_reads.clear()
+                        results.start(sidx, tcs)
                         last_call_step = sidx
                         last_call_sig = summarize_tool_calls(tcs)
-                        for tool_idx, tc in enumerate(tcs):
+                        for tc in tcs:
                             tname = str(tc.get("name") or "")
                             args = tc.get("args") or {}
                             fp = args.get("Path")
@@ -3424,20 +3488,19 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
                                 pkey = norm_path_key(fp)
                                 ft = files_map.setdefault(pkey, FileTouch(path=fp, last_step=sidx, is_dep=is_dep_path(fp)))
                                 ft.last_step = sidx
-                                pending_reads[tool_idx] = (ft, _parse_pos_int(args.get("StartLine")), _parse_pos_int(args.get("EndLine")))
                 elif stype == "GENERIC":
                     content = str(obj.get("content") or "")
-                    status = str(obj.get("status") or "")
-                    tool_idx = _generic_tool_index(obj, result_slots) if status != "RUNNING" or BG_TASK_ID_RE.search(content) else None
-                    if tool_idx is not None and status == "DONE":
-                        _record_confirmed_result(pending_calls[tool_idx], last_call_step, sidx, content, decisions, files_map)
-                    read = pending_reads.pop(tool_idx, None)
-                    if read and _is_successful_read_result(status, content):
-                        _record_read(*read, content)
+                    status = _tool_status(content, str(obj.get("status") or ""))
+                    matched = results.take(obj) if status != "RUNNING" or BG_TASK_ID_RE.search(content) else None
+                    call_step, call_sig = last_call_step, last_call_sig
+                    if matched:
+                        call_step, call = matched
+                        call_sig = summarize_tool_calls([call])
+                        _record_confirmed_result(call, call_step, sidx, content, decisions, files_map, status)
                     if status == "ERROR":
                         cleaned, ec = _clean_tool_output(content, 4000)
                         tool_arcs.append({
-                            "call_step": last_call_step, "res_step": sidx, "sig": last_call_sig,
+                            "call_step": call_step, "res_step": sidx, "sig": call_sig,
                             "status": "ERROR", "exit_code": ec, "output": cleaned,
                         })
                 elif stype == "SYSTEM_MESSAGE":
@@ -3707,17 +3770,14 @@ def _archive_role(obj: dict[str, Any], cid: str) -> tuple[str, str]:
     status = str(obj.get("status") or "")
     content = str(obj.get("content") or "")
     if kind == "GENERIC":
-        match = TOOL_TS_HEADER_RE.match(content)
-        if match and match.group(1) not in (None, "0"):
-            status = "ERROR"
-        return "TOOL", status
+        return "TOOL", _tool_status(content, status)
     if kind == "SYSTEM_MESSAGE":
         outer = parse_outer_system_message(content)
         if outer:
             sender, body = outer
-            completion = _task_completion(sender, body)
+            completion = _task_completion(sender, body, status)
             if completion:
-                return "TOOL", "ERROR" if status == "ERROR" else completion[1]
+                return "TOOL", completion[1]
             if (sender != cid and SUBAGENT_ID_RE.fullmatch(sender)
                     and not body.strip().startswith("[swarm] new board message")):
                 return "SUBAGENT", status
@@ -3752,7 +3812,7 @@ def _format_archive_step(obj: dict[str, Any], verbose: bool = False, cid: str = 
         _, status = _archive_role(obj, cid)
         cap = 5000 if verbose else 2200
         cleaned, exit_c = _clean_tool_output(content, cap)
-        if not cleaned:
+        if not cleaned and status != "ERROR":
             return ""
         tag = f" | {status}" if status and status != "DONE" else ""
         ec = f" | exit={exit_c}" if exit_c else ""
@@ -4272,7 +4332,9 @@ def _parse_non_neg_int(val: Any) -> int | None:
     return None
 
 
-def _is_subagent_payload(payload: dict[str, Any], env: dict[str, str] | None = None) -> bool:
+def _is_subagent_payload(
+    payload: dict[str, Any], env: dict[str, str] | None = None, *, transcript: Path | None = None,
+) -> bool:
     e = env if env is not None else os.environ
     if str(e.get("ANTIGRAVITY_PARENT_CONVERSATION_ID", "")).strip():
         return True
@@ -4284,7 +4346,13 @@ def _is_subagent_payload(payload: dict[str, Any], env: dict[str, str] | None = N
         obj = payload.get(sub)
         if isinstance(obj, dict):
             bags.append(obj)
+    # Positive worker evidence in any bag takes precedence over primary defaults.
+    primary = False
+    roots: set[str] = set()
     for bag in bags:
+        root = str(bag.get("rootConversationId") or bag.get("root_conversation_id") or "").strip()
+        if root:
+            roots.add(root)
         for bkey in ("subagent", "isSubagent", "is_subagent", "swarmWorker", "isSwarmWorker", "is_swarm_worker"):
             if bag.get(bkey) is True:
                 return True
@@ -4295,15 +4363,14 @@ def _is_subagent_payload(payload: dict[str, Any], env: dict[str, str] | None = N
         depth = _parse_non_neg_int(bag.get("nestingDepth") if "nestingDepth" in bag else bag.get("nesting_depth"))
         if depth is not None and depth > 0:
             return True
+        if depth == 0 or any(bag.get(k) is False for k in ("subagent", "isSubagent", "is_subagent")):
+            primary = True
         swarm_obj = bag.get("swarm")
         if isinstance(swarm_obj, dict) and (swarm_obj.get("isWorker") is True or swarm_obj.get("is_worker") is True):
             return True
-    root_id = str(
-        payload.get("rootConversationId")
-        or payload.get("root_conversation_id")
-        or e.get("ANTIGRAVITY_ROOT_CONVERSATION_ID")
-        or ""
-    ).strip()
+    env_root = str(e.get("ANTIGRAVITY_ROOT_CONVERSATION_ID") or "").strip()
+    if not roots and env_root:
+        roots.add(env_root)
     conv_id = str(
         payload.get("conversationId")
         or payload.get("conversation_id")
@@ -4312,9 +4379,9 @@ def _is_subagent_payload(payload: dict[str, Any], env: dict[str, str] | None = N
         or e.get("ANTIGRAVITY_CONVERSATION_ID")
         or ""
     ).strip()
-    if root_id and conv_id and root_id != conv_id:
-        return True
-    return False
+    if roots and conv_id:
+        return roots != {conv_id}
+    return not primary and transcript is not None and detect_subagent_transcript(transcript)
 
 
 def _idle_notice_minutes_from_text(text: Any) -> int | None:
@@ -4586,9 +4653,7 @@ def _maybe_guard_idle_wakeup(
     if not isinstance(raw_last_user, str):
         return "allow", None
 
-    if _is_subagent_payload(payload, env):
-        return "allow", None
-    if detect_subagent_transcript(full_path if full_path.is_file() else compact_path):
+    if _is_subagent_payload(payload, env, transcript=full_path if full_path.is_file() else compact_path):
         return "allow", None
 
     conv_id = str(
@@ -4674,23 +4739,31 @@ def _maybe_guard_idle_wakeup(
         "observed_count": prev_ig.get("observed_count", 0) if type(prev_ig.get("observed_count")) is int else 0,
         "cooldown_bypass_count": prev_ig.get("cooldown_bypass_count", 0) if type(prev_ig.get("cooldown_bypass_count")) is int else 0,
         "last_block_ts": prev_ig.get("last_block_ts", 0.0) if isinstance(prev_ig.get("last_block_ts"), (int, float)) else 0.0,
+        "last_observe_ts": prev_ig.get("last_observe_ts", 0.0) if isinstance(prev_ig.get("last_observe_ts"), (int, float)) else 0.0,
     }
     if idle_minutes is not None:
         ig["last_idle_minutes"] = idle_minutes
 
-    if mode == "observe":
-        ig["observed_count"] += 1
-        return "observe", ig
-
+    # Observations simulate cooldown but must never suppress a later real block.
+    # A future timestamp after a clock rollback is also inside the cooldown.
     last_block_ts = float(ig["last_block_ts"])
-    if last_block_ts > 0 and 0 <= (now - last_block_ts) < cooldown_sec:
+    if mode == "observe":
+        last_block_ts = max(last_block_ts, float(ig["last_observe_ts"]))
+    if last_block_ts > 0 and now - last_block_ts < cooldown_sec:
+        if mode == "observe":
+            return "allow", None
         ig["cooldown_bypass_count"] += 1
         return "allow", ig
 
     # A finished task or user message may reach the full log before the compact log
-    # and initialNumSteps. Only pay for the second tail read when about to terminate.
+    # and initialNumSteps. Both modes must pass the same final confirmation.
     if not _full_tail_confirms_idle(full_path, steps[max(0, tail["boundary"]):]):
         return "allow", None
+
+    if mode == "observe":
+        ig["observed_count"] += 1
+        ig["last_observe_ts"] = round(now, 3)
+        return "observe", ig
 
     ig["blocked_count"] += 1
     ig["last_block_ts"] = round(now, 3)
@@ -4733,6 +4806,21 @@ def run_hook() -> None:
         _run_locked_hook(payload, compact_path, full_path, state_path)
 
 
+def _retry_matches_capture(retry: Path, full_path: Path, checkpoint: int) -> bool:
+    """Only retry an aged first checkpoint when the failed delivery still matches."""
+    try:
+        digest = retry.read_text(encoding="ascii")
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return False
+        doc, _ = _load_verified_capture(_capture_path_for_cp(full_path, checkpoint), digest)
+        meta = doc["meta"]
+        return (meta["checkpoint"] == checkpoint and bool(meta["transcript_prefix_sha256"])
+                and _prefix_digest_up_to(full_path, meta["transcript_prefix_bytes"], checkpoint)
+                == meta["transcript_prefix_sha256"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
 def _run_locked_hook(payload: dict[str, Any], compact_path: Path, full_path: Path, state_path: Path) -> None:
     legacy_state_path = state_path.parent / "rehydrate_state.json"
     read_state_path = state_path if state_path.is_file() else (legacy_state_path if legacy_state_path.is_file() else None)
@@ -4771,9 +4859,17 @@ def _run_locked_hook(payload: dict[str, Any], compact_path: Path, full_path: Pat
     if saw_nudge:
         nudge_epoch = cur_epoch
 
+    retry = state_path.with_suffix(".retry")
+
     def commit(ancestors: list[dict[str, Any]] | None, cache: dict[str, Any] | None) -> bool:
-        return save_state(state_path, latest_cp, new_offset, ancestors, latest_tokens, nudge_epoch, cache,
-                          checked_prefix_sha256=scanned_prefix_sha, idle_guard=idle_guard_state)
+        saved = save_state(state_path, latest_cp, new_offset, ancestors, latest_tokens, nudge_epoch, cache,
+                           checked_prefix_sha256=scanned_prefix_sha, idle_guard=idle_guard_state)
+        if saved and retry.is_file():
+            try:
+                retry.unlink()
+            except OSError:
+                pass
+        return saved
 
     def defer_checkpoint() -> None:
         save_state(state_path, prev_cp, prev_offset, cached_ancestors, prev_tokens,
@@ -4792,12 +4888,12 @@ def _run_locked_hook(payload: dict[str, Any], compact_path: Path, full_path: Pat
         size = sealed_cache.get("prefix_bytes")
         digest = sealed_cache.get("prefix_sha256")
         if (sealed_cache.get("up_to_step") == latest_cp - 1 and type(size) is int
-                and size > 0 and digest and full_path.is_file()):
+                and size >= 0 and digest and full_path.is_file()):
             st = full_path.stat()
             stamp = [st.st_size, st.st_mtime_ns]
             if (sealed_cache.get("full_stamp") != stamp or new_offset < prev_offset
                     or (new_offset == prev_offset and scanned_prefix_sha != prev_prefix_sha)):
-                refresh = repair_only or _prefix_digest_up_to(full_path, size) != digest
+                refresh = repair_only or _prefix_digest_up_to(full_path, size, latest_cp) != digest
                 if not refresh:
                     sealed_cache["full_stamp"] = stamp
 
@@ -4812,8 +4908,7 @@ def _run_locked_hook(payload: dict[str, Any], compact_path: Path, full_path: Pat
             nudge_enabled
             and latest_tokens >= hw_limit
             and nudge_epoch != cur_epoch
-            and not _is_subagent_payload(payload)
-            and not detect_subagent_transcript(full_path if full_path.is_file() else compact_path)
+            and not _is_subagent_payload(payload, transcript=full_path if full_path.is_file() else compact_path)
         ):
             nudge_epoch = cur_epoch
             if not commit(cached_ancestors, sealed_cache):
@@ -4841,7 +4936,8 @@ def _run_locked_hook(payload: dict[str, Any], compact_path: Path, full_path: Pat
         print("{}")
         return
 
-    if (already_done and not refresh) or (first_observation and not fresh and pending_checkpoint != latest_cp):
+    if (already_done and not refresh) or (first_observation and not fresh and pending_checkpoint != latest_cp
+                                          and not _retry_matches_capture(retry, full_path, latest_cp)):
         ancestors = resolve_fork_ancestors(full_path, cached_ancestors)
         commit(ancestors, sealed_cache)
         print("{}")
@@ -4871,7 +4967,17 @@ def _run_locked_hook(payload: dict[str, Any], compact_path: Path, full_path: Pat
         return
     cache = stats["sealed_cache"]
     cache["full_stamp"] = [before.st_size, before.st_mtime_ns]
-    if not commit(ancestors, cache) or repair_only or already_done or stats["already_delivered"]:
+    if refresh and sealed_cache and sealed_cache.get("history_sha256") == cache["history_sha256"]:
+        repair_only = True
+    deliver = not (repair_only or already_done or stats["already_delivered"])
+    saved = commit(ancestors, cache)
+    if not saved and deliver and first_observation:
+        # The primary state path may be unwritable. A partial digest is never trusted.
+        try:
+            retry.write_text(cache["capture_sha256"], encoding="ascii")
+        except OSError:
+            pass
+    if not saved or not deliver:
         print("{}")
         return
     chunks: list[str] = stats.get("chunks") or [res[0]]

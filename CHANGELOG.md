@@ -2,6 +2,20 @@
 
 All notable changes to **agy-recall** are documented in this file.
 
+## [4.2.2] - 2026-12-27
+
+### Fixed
+- **Tool results**: Reject ambiguous anonymous replies in mixed batches. Match delayed named replies across turns and checkpoints without discarding newer edits or reads.
+- **Read coverage**: Preserve leading blank lines and empty numbered lines when comparing read output with disk.
+- **Checkpoint history**: Check the actual checkpoint boundary to detect backfilled steps. Keep the current snapshot after a rewind and prefer it in archive lookups.
+- **Delivery**: Retry a failed first state write beyond the freshness window when the saved retry digest still matches. Refresh snapshots without resending cards for equivalent JSON rewrites.
+- **Reminders and idle guard**: Recognize main sessions after long startup sequences. Confirm the full transcript and simulate cooldown before counting observations, without delaying real blocks.
+- **Archive CLI**: Detect nonzero exits with CRLF, LF or no final newline. Keep failed commands visible in `--expand` even when they produce no output.
+
+### Verification and compatibility
+- Added 11 regression tests for 11 fixes, bringing the functional suite to 48 checks.
+- Python 3.10+ standard library only. Existing captures remain readable. At the next compaction, snapshots missing the new history digest or awaiting relevant tool replies are replayed from the original log.
+
 ## [4.2.1] - 2026-12-27
 
 ### Fixed
