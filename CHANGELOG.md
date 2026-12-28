@@ -2,6 +2,22 @@
 
 All notable changes to **agy-recall** are documented in this file.
 
+## [4.2.5] - 2026-12-28
+
+### Fixed
+- **Session identity**: Preserve verified worker assignments through temporary log rollbacks and snapshot rewrites. A quoted assignment heading cannot establish worker identity.
+- **Tool results**: Do not treat command output as a user's answer when a batch is damaged or IDs conflict. Keep independent calls visible and prevent late receipts from overriding newer Swarm requests.
+- **Checkpoint recovery**: Track newly observed steps while waiting for both logs. Recheck missing or changed history before acknowledging delivery.
+- **Forks**: The hook and CLI now agree on parent selection. Explicit lineage can correct an earlier inference. Switching from compact to full history no longer resends a card for identical inherited content.
+- **Upgrades**: Recognize more legacy batches with mixed tool field orders. If history cannot be verified, prefer a possible repeat over silently dropping an edit.
+
+### Performance
+- Verify common legacy LF and CRLF layouts in one pass. Filter alternative layouts by byte count and limit the fallback scan. Warm fork checks verify inherited bytes without parsing new parent steps.
+
+### Verification and compatibility
+- Added 55 regression, compatibility and performance checks since v4.2.4, bringing the suite to 126. Benchmarks now cover forked sessions and migration of 32,000 calls.
+- Python 3.10+ standard library only. No configuration changes required. Older snapshots remain readable; older result-matching metadata triggers replay at the next compaction.
+
 ## [4.2.4] - 2026-12-28
 
 ### Fixed

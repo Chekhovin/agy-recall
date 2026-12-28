@@ -8,8 +8,10 @@ lossless cursor recall, and user-only search with growing pending tool batches.
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stdout
 import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 from statistics import median
@@ -205,12 +207,17 @@ def _pending_search_benchmark(base: Path, iters: int) -> list[dict[str, Any]]:
     log = base / "pending" / "transcript_full.jsonl"
     log.parent.mkdir()
     results = []
-    for count, resolved in ((500, False), (1000, False), (2000, False), (4000, False), (4000, True)):
+    for count, mode in ((500, "pending"), (1000, "pending"), (2000, "pending"), (4000, "pending"),
+                        (4000, "immediate"), (4000, "reverse")):
         rows = [{"step_index": 0, "type": "USER_INPUT", "content": "Begin"}]
         for i in range(count):
             call = {"id": str(i), "name": "run_command", "args": {"CommandLine": "test"}}
             rows.append({"step_index": len(rows), "type": "PLANNER_RESPONSE", "tool_calls": [call]})
-            if resolved:
+            if mode == "immediate":
+                rows.append({"step_index": len(rows), "type": "GENERIC", "status": "DONE",
+                             "tool_call_id": str(i), "content": "ok"})
+        if mode == "reverse":
+            for i in reversed(range(count)):
                 rows.append({"step_index": len(rows), "type": "GENERIC", "status": "DONE",
                              "tool_call_id": str(i), "content": "ok"})
         target = len(rows)
@@ -223,8 +230,97 @@ def _pending_search_benchmark(base: Path, iters: int) -> list[dict[str, Any]]:
             samples.append((time.perf_counter() - started) * 1000)
             if [item["step"] for item in json.loads(reply)["hits"]] != [target]:
                 raise RuntimeError("Tool history interfered with user search")
-        results.append({"calls": count, "resolved": resolved, "median_ms": round(median(samples), 2)})
+        results.append({"calls": count, "resolved": mode != "pending", "mode": mode,
+                        "median_ms": round(median(samples), 2)})
     return results
+
+
+def _fork_turn_benchmark(base: Path, iters: int, count: int = 10_000) -> dict[str, Any]:
+    """Warm child hook, excluding setup and writes to the independent parent."""
+    brain = base / "fork" / "brain"
+    child = "aaaaaaaa-1111-2222-3333-444444444444"
+    parent = brain / "bbbbbbbb-1111-2222-3333-444444444444" / ".system_generated/logs/transcript_full.jsonl"
+    full = brain / child / ".system_generated/logs/transcript_full.jsonl"
+    compact = full.with_name("transcript.jsonl")
+    state = full.with_name("recall_state.json")
+    payload = {"conversationId": child, "transcriptPath": str(compact), "cwd": str(base)}
+    for path in (parent, full):
+        path.parent.mkdir(parents=True)
+    rows = [{"step_index": 0, "type": "USER_INPUT", "content": "InheritedRule"}]
+    rows.extend({"step_index": i, "type": "PLANNER_RESPONSE", "content": "x" * 350} for i in range(1, count))
+    _write_jsonl(parent, rows)
+    _write_jsonl(full, [{"step_index": count, "type": "USER_INPUT", "content": "Child"},
+                        {"step_index": count + 1, "type": "CHECKPOINT", "content": "Summary"}])
+    compact.write_bytes(full.read_bytes())
+
+    def invoke() -> str:
+        with redirect_stdout(io.StringIO()) as out:
+            ar._run_locked_hook(payload, compact, full, state)
+        return out.getvalue().strip()
+
+    if "InheritedRule" not in invoke():
+        raise RuntimeError("Missing inherited context")
+    report = {"parent_steps": count, "inherited_bytes": parent.stat().st_size}
+    for phase in ("static", "appending", "after_append"):
+        samples = []
+        for i in range(iters + 1):
+            if phase == "appending":
+                with parent.open("ab") as stream:
+                    tail = {"step_index": count + i, "type": "PLANNER_RESPONSE", "content": "y" * 95_000}
+                    stream.write(json.dumps(tail).encode() + b"\n")
+            start = time.perf_counter()
+            reply = invoke()
+            elapsed = (time.perf_counter() - start) * 1000
+            if reply != "{}":
+                raise RuntimeError("Parent append caused a spurious recovery")
+            if i:
+                samples.append(elapsed)
+        report[phase + "_ms"] = round(median(samples), 2)
+    return report
+
+
+def _legacy_migration_benchmark(base: Path, iters: int, calls: int) -> dict[str, Any]:
+    """Measure proof of equivalence on reserialized logs, excluding fixture generation."""
+    full = base / "legacy" / "transcript_full.jsonl"
+    compact = full.with_name("transcript.jsonl")
+    full.parent.mkdir()
+    cp = 2 * calls + 1
+
+    def write_log(sorted_keys: bool) -> None:
+        with full.open("wb") as stream:
+            def emit(index: int, kind: str, content: str, **fields: Any) -> None:
+                row = {"step_index": index, "created_at": "2026-12-03T01:00:00Z",
+                       "type": kind, "content": content, **fields}
+                stream.write(json.dumps(row, sort_keys=sorted_keys).encode() + b"\n")
+
+            emit(0, "USER_INPUT", "First")
+            for i in range(calls):
+                emit(2 * i + 1, "PLANNER_RESPONSE", "",
+                     tool_calls=[{"name": "run_command", "args": {"CommandLine": "echo Hi"}}])
+                emit(2 * i + 2, "GENERIC", "x" * 700, status="DONE")
+            emit(cp, "CHECKPOINT", "summary")
+
+    write_log(False)
+    result = ar.build_rehydration(full, up_to_checkpoint_step=cp)
+    if result is None:
+        raise RuntimeError("Missing migration fixture")
+    cache = result[1]["sealed_cache"]
+    capture = Path(cache["capture_path"])
+    doc = json.loads(capture.read_bytes())
+    expected = doc["meta"].pop("history_sha256")
+    cache.pop("history_sha256")
+    capture.write_bytes(json.dumps(doc).encode())
+    cache["capture_sha256"] = hashlib.sha256(capture.read_bytes()).hexdigest()
+    write_log(True)
+    compact.write_bytes(full.read_bytes())
+    elapsed = []
+    for _ in range(iters):
+        start = time.perf_counter()
+        actual = ar._legacy_history_digest(compact, full, cp, cache)
+        elapsed.append((time.perf_counter() - start) * 1000)
+        if actual != expected:
+            raise RuntimeError("Reordered tool history could not be verified")
+    return {"calls": calls, "bytes": full.stat().st_size, "median_ms": round(median(elapsed), 2)}
 
 
 def run_benchmark(iterations: int = 3, smoke: bool = False) -> dict[str, Any]:
@@ -260,6 +356,8 @@ def run_benchmark(iterations: int = 3, smoke: bool = False) -> dict[str, Any]:
                 row["cursor_recall"] = _verify_cursor_recall(sc["path"], sc["cursor_step"], sc["expected_step"])
             results.append(row)
         search = _pending_search_benchmark(Path(td), iters)
+        fork = _fork_turn_benchmark(Path(td), iters, 500 if smoke else 10_000)
+        migration = _legacy_migration_benchmark(Path(td), iters, 64 if smoke else 32_000)
 
     return {
         "python": sys.version.split()[0],
@@ -267,6 +365,8 @@ def run_benchmark(iterations: int = 3, smoke: bool = False) -> dict[str, Any]:
         "iterations": iters,
         "scenarios": results,
         "pending_search": search,
+        "fork_turn": fork,
+        "legacy_migration": migration,
     }
 
 
@@ -304,8 +404,13 @@ def main() -> int:
     print("\n> Build time includes capture writes for every profile. Payload byte counts cover injected hook bytes. Total session tokens and task outcomes depend on follow-up `--select`/`read_file` round-trips. On tiny sessions (Scenario 2), progressive indexing yields no size advantage and the shrink guard keeps small content inline.")
     print("\nUser-only archive search (median ms):")
     for row in report["pending_search"]:
-        label = "resolved" if row["resolved"] else "pending"
+        label = row["mode"]
         print(f"- {row['calls']} {label}: {row['median_ms']:.2f}")
+    fork = report["fork_turn"]
+    print(f"\nWarm child hook ({fork['parent_steps']} parent steps, {fork['inherited_bytes']} B; median ms): "
+          f"static {fork['static_ms']}, appending {fork['appending_ms']}, after append {fork['after_append_ms']}")
+    legacy = report["legacy_migration"]
+    print(f"Legacy reformat verification ({legacy['calls']} calls, {legacy['bytes']} B): {legacy['median_ms']} ms")
     return 0
 
 

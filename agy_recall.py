@@ -341,6 +341,8 @@ class SubagentRecord:
     prompt_head: str = ""
     reply_excerpt: str = ""
     is_running: bool = True
+    # Replay-only ownership: two adds with the same name can share one planner step.
+    pending_add: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -755,6 +757,16 @@ def render_cli_prefix(script_path: Path | None = None) -> str:
         return f'{py_cmd} -X utf8 "{path_s}"'
     py_cmd = "python3"
     return f"{py_cmd} -X utf8 {shlex.quote(str(sp))}"
+
+
+def _parent_checkpoint(content: str) -> bool:
+    """Only a native request heading is role evidence, never a quoted example."""
+    for line in content.splitlines():
+        if line.startswith(("# User Requests", "<summary>", "```", "~~~")):
+            break
+        if line.rstrip() == "# Parent Agent Messages":
+            return True
+    return False
 
 
 def parse_native_checkpoint_users(cp_content: str) -> list[str]:
@@ -1206,8 +1218,8 @@ def read_first_step_info(jsonl_path: Path) -> tuple[int, float | None] | None:
                     return None
                 if not raw.strip():
                     continue
-                obj = json.loads(raw.decode("utf-8", "replace"))
-                if not isinstance(obj, dict):
+                obj = _parse_archive_step(raw.decode("utf-8", "replace"))
+                if obj is None:
                     continue
                 sidx = obj.get("step_index")
                 if type(sidx) is int:
@@ -1252,7 +1264,7 @@ def detect_subagent_transcript(jsonl_path: Path) -> bool | None:
                     # A long prompt and a long model reply must not be treated alike.
                     clipped = _clipped_step_type(raw)
                     if clipped == "USER_INPUT":
-                        return False
+                        return None if saw_response else False
                     return True if saw_sys_or_ephem and (saw_response or clipped == "PLANNER_RESPONSE") else None
                 remaining -= len(raw)
                 if not raw.strip():
@@ -1260,7 +1272,9 @@ def detect_subagent_transcript(jsonl_path: Path) -> bool | None:
                 obj = json.loads(raw.decode("utf-8", "replace"))
                 stype = obj.get("type") if isinstance(obj, dict) else None
                 if stype == "USER_INPUT":
-                    return False
+                    # A later user turn does not establish who started the
+                    # session. A worker may have already answered its parent.
+                    return None if saw_response else False
                 if stype in ("SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE"):
                     saw_sys_or_ephem = True
                 elif stype == "PLANNER_RESPONSE":
@@ -1289,7 +1303,7 @@ def find_step_epoch_in_transcript(jsonl_path: Path, target_step: int) -> tuple[i
                 continue
             try:
                 obj = json.loads(raw.decode("utf-8", "replace"))
-            except json.JSONDecodeError:
+            except ValueError:
                 continue
             if not isinstance(obj, dict):
                 continue
@@ -1308,10 +1322,11 @@ def find_step_epoch_in_transcript(jsonl_path: Path, target_step: int) -> tuple[i
         step_pat = re.compile(rb'"step_index"\s*:\s*' + str(target_step).encode("ascii") + rb"\b")
         with open(jsonl_path, "rb") as fb:
             for raw in fb:
-                if step_pat.search(raw[:160]):
+                # A long content field may precede the top-level step_index.
+                if step_pat.search(raw):
                     try:
                         obj = json.loads(raw.decode("utf-8", "replace"))
-                    except json.JSONDecodeError:
+                    except ValueError:
                         continue
                     if isinstance(obj, dict) and obj.get("step_index") == target_step:
                         return (last_step or target_step), parse_iso_epoch(obj.get("created_at"))
@@ -1341,7 +1356,9 @@ def load_history_fork_hints(brain_dir: Path) -> tuple[dict[str, set[str]], list[
                     continue
                 try:
                     obj = json.loads(raw.decode("utf-8", "replace"))
-                except json.JSONDecodeError:
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
                     continue
                 cid = obj.get("conversationId")
                 ws = obj.get("workspace")
@@ -1350,8 +1367,11 @@ def load_history_fork_hints(brain_dir: Path) -> tuple[dict[str, set[str]], list[
                         norm_ws = normalize_workspace_uri(ws)
                         if norm_ws:
                             cid_workspaces.setdefault(cid, set()).add(norm_ws)
-                    if obj.get("display") == "/fork" and isinstance(obj.get("timestamp"), (int, float)):
-                        fork_events.append((cid, float(obj["timestamp"]) / 1000.0))
+                    if obj.get("display") == "/fork" and type(obj.get("timestamp")) in (int, float):
+                        try:
+                            fork_events.append((cid, float(obj["timestamp"]) / 1000.0))
+                        except OverflowError:
+                            continue
         except OSError:
             pass
 
@@ -1359,7 +1379,7 @@ def load_history_fork_hints(brain_dir: Path) -> tuple[dict[str, set[str]], list[
     if db_path.is_file():
         conn = None
         try:
-            conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=0.8)
+            conn = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True, timeout=0.8)
             for cid, ws_json, pcid in conn.execute(
                 "SELECT conversation_id, workspace_uris, parent_conversation_id FROM conversation_summaries"
             ):
@@ -1376,7 +1396,7 @@ def load_history_fork_hints(brain_dir: Path) -> tuple[dict[str, set[str]], list[
                                     nu = normalize_workspace_uri(u)
                                     if nu:
                                         cid_workspaces.setdefault(cid, set()).add(nu)
-                    except json.JSONDecodeError:
+                    except ValueError:
                         pass
             try:
                 for cid, pid in conn.execute("SELECT conversation_id, parent_id FROM conversation_parents"):
@@ -1417,6 +1437,9 @@ def validate_cached_ancestors(
         ):
             return None
         path = Path(p_str)
+        if path.name == "transcript.jsonl" and path.with_name("transcript_full.jsonl").is_file():
+            # A fallback must not shadow a full transcript that has caught up.
+            return None
         if (path.name not in {"transcript_full.jsonl", "transcript.jsonl"}
                 or path.parent.name != "logs" or path.parent.parent.name != ".system_generated"
                 or infer_cid_from_transcript_path(path) != cid):
@@ -1459,6 +1482,49 @@ def validate_cached_ancestors(
     return cleaned
 
 
+def _local_fork_hint(full_path: Path) -> list[dict[str, Any]] | None:
+    """Prefer committed lineage, or a published snapshot if state is not available."""
+    state, _ = _read_hook_state(full_path.with_name("recall_state.json"))
+    if state.get("fork_ancestors"):
+        return state["fork_ancestors"]
+    if not any(full_path.parent.glob("recall_capture_cp*.json")):
+        return None
+    checkpoints, _, _ = _locate_checkpoint_and_guard(full_path, None)
+    for cp in reversed(checkpoints):
+        try:
+            doc, _ = _load_verified_capture(_capture_path_for_cp(full_path, cp))
+        except (OSError, ValueError):
+            continue
+        meta = doc.get("meta")
+        if (isinstance(meta, dict) and meta.get("checkpoint") == cp
+                and meta.get("conversation_id") == infer_cid_from_transcript_path(full_path)
+                and isinstance(meta.get("fork_lineage"), list)):
+            return meta["fork_lineage"][:-1]
+    return None
+
+
+def _fork_parent_hints(ancestors: Any, brain: Path, child: str, first: int) -> dict[str, str]:
+    """Extract only contiguous local edges. Never open a path from a hint."""
+    hints = {}
+    if not isinstance(ancestors, list) or len(ancestors) > MAX_FORK_DEPTH:
+        return hints
+    for seg in reversed(ancestors):
+        if not isinstance(seg, dict):
+            break
+        cid = seg.get("cid")
+        if (not isinstance(cid, str) or cid in ("", ".", "..", child) or cid in hints
+                or Path(cid).name != cid or type(seg.get("min_step")) is not int
+                or type(seg.get("max_step")) is not int or seg["max_step"] != first - 1
+                or not 0 <= seg["min_step"] < first):
+            break
+        logs = brain / cid / ".system_generated" / "logs"
+        if seg.get("path") not in (str(logs / "transcript_full.jsonl"), str(logs / "transcript.jsonl")):
+            break
+        hints[child] = cid
+        child, first = cid, seg["min_step"]
+    return hints
+
+
 def resolve_fork_ancestors(full_path: Path, cached_ancestors: Any = None) -> list[dict[str, Any]]:
     first_info = read_first_step_info(full_path)
     if first_info is None or first_info[0] <= 0:
@@ -1473,6 +1539,11 @@ def resolve_fork_ancestors(full_path: Path, cached_ancestors: Any = None) -> lis
 
     cid_workspaces, fork_events, explicit_parents = load_history_fork_hints(brain_dir)
     cur_cid = infer_cid_from_transcript_path(full_path)
+    if cached_ancestors is None:
+        cached_ancestors = _local_fork_hint(full_path)
+    hints = _fork_parent_hints(cached_ancestors, brain_dir, cur_cid, cur_first_step)
+    if not hints or len(hints) != len(cached_ancestors):
+        cached_ancestors = None
     valid_cache = validate_cached_ancestors(
         cached_ancestors, cur_first_step, brain_dir=brain_dir, cur_cid=cur_cid,
         explicit_parents=explicit_parents, cur_first_epoch=cur_first_epoch,
@@ -1488,7 +1559,9 @@ def resolve_fork_ancestors(full_path: Path, cached_ancestors: Any = None) -> lis
                 break
             child = parent
         else:
-            return valid_cache
+            # A previously incomplete chain may now have earlier ancestors.
+            if valid_cache[0]["min_step"] == 0:
+                return valid_cache
     visited: set[str] = {cur_cid}
     ancestors_rev: list[dict[str, Any]] = []
     child_cid, child_first_step, child_first_epoch = cur_cid, cur_first_step, cur_first_epoch
@@ -1499,6 +1572,7 @@ def resolve_fork_ancestors(full_path: Path, cached_ancestors: Any = None) -> lis
         need_prev = child_first_step - 1
         child_ws = cid_workspaces.get(child_cid, set())
         expected_parent = explicit_parents.get(child_cid, "")
+        preferred = expected_parent or hints.get(child_cid, "")
         best_score: tuple[int, int, int, float] | None = None
         best_seg: tuple[str, Path, int, float | None] | None = None
 
@@ -1511,7 +1585,7 @@ def resolve_fork_ancestors(full_path: Path, cached_ancestors: Any = None) -> lis
             cand_cid = cand_dir.name
             if cand_cid in visited or not cand_dir.is_dir():
                 continue
-            if expected_parent and cand_cid != expected_parent:
+            if preferred and cand_cid != preferred:
                 continue
             cand_ws = cid_workspaces.get(cand_cid, set())
             if not expected_parent and child_ws and cand_ws and child_ws.isdisjoint(cand_ws):
@@ -1548,6 +1622,9 @@ def resolve_fork_ancestors(full_path: Path, cached_ancestors: Any = None) -> lis
             if best_score is None or score > best_score:
                 best_score = score
                 best_seg = (cand_cid, cand_full, cand_first[0], cand_first[1])
+            elif score == best_score:
+                # Filesystem enumeration order is not proof of parentage.
+                best_seg = None
 
         if best_seg is None:
             break
@@ -1825,7 +1902,10 @@ def _parse_pos_int(val: Any) -> int | None:
     if isinstance(val, bool) or val is None:
         return None
     try:
-        iv = int(str(val).strip().strip('"'))
+        raw = str(val).strip().strip('"')
+        if len(raw) > 20:  # No real file has line indices this wide, including on pre-limit Python.
+            return None
+        iv = int(raw)
         return iv if iv > 0 else None
     except (ValueError, TypeError):
         return None
@@ -1869,8 +1949,8 @@ def _parse_read_result_window(content: str) -> tuple[str, tuple[int, int, int] |
     if READ_WINDOW_PREFIX_RE.match(first_line):
         m = READ_WINDOW_RE.match(first_line)
         if m:
-            first, last, reported_total = map(int, m.groups())
-            if 1 <= first <= last <= reported_total:
+            first, last, reported_total = map(_parse_pos_int, m.groups())
+            if first and last and reported_total and first <= last <= reported_total:
                 return "valid", (first, last, reported_total)
         return "invalid", None
     return "none", None
@@ -1926,10 +2006,12 @@ def _record_read(touch: FileTouch, start: int | None, end: int | None, content: 
             numbered = [re.fullmatch(r"\s*(\d+):(?:[ \t](.*))?", line) for line in body]
             if not all(numbered):
                 return
-            first_number = int(numbered[0].group(1))
             if window is None:
+                first_number = _parse_pos_int(numbered[0].group(1))
+                if first_number is None:
+                    return
                 first = first_number
-            if any(int(match.group(1)) != first + i for i, match in enumerate(numbered)):
+            if any(_parse_pos_int(match.group(1)) != first + i for i, match in enumerate(numbered)):
                 return
             body = [match.group(2) or "" for match in numbered]
         actual_last = first + len(body) - 1
@@ -1950,14 +2032,32 @@ def _record_read(touch: FileTouch, start: int | None, end: int | None, content: 
         touch.read_file_bytes = len(raw)
 
 
-def _generic_tool_index(obj: dict[str, Any], pending: deque[tuple[int, str]]) -> int | None:
+def _tool_id(obj: dict[str, Any], *, call: bool = False) -> str | None:
+    """Return a normalized ID, '' for anonymous, None for contradictory or invalid aliases."""
+    # Numeric zero is a real ID. A result's own step ID is not a tool ID.
+    ident = ""
+    for key in (("id", "tool_call_id", "toolCallId") if call else ("tool_call_id", "toolCallId")):
+        value = obj.get(key)
+        if value is None or value == "":
+            continue
+        if not isinstance(value, str) and type(value) is not int:
+            return None
+        value = str(value)
+        if ident and value != ident:
+            return None
+        ident = value
+    return ident
+
+
+def _generic_tool_index(obj: dict[str, Any], pending: deque[tuple[int, str]], ident: str | None = None) -> int | None:
     """Consume one slot from a single-ID bucket, never a foreign receipt."""
-    ident = str(obj.get("tool_call_id") or obj.get("toolCallId") or "")
+    if ident is None:
+        ident = _tool_id(obj)
     return pending.popleft()[0] if pending and pending[0][1] == ident else None
 
 
-def _tool_result_slots(tool_calls: list[dict[str, Any]]) -> deque[tuple[int, str]]:
-    return deque((i, str(call.get("id") or call.get("tool_call_id") or call.get("toolCallId") or ""))
+def _tool_result_slots(tool_calls: list[dict[str, Any]]) -> deque[tuple[int, str | None]]:
+    return deque((i, _tool_id(call, call=True))
                  for i, call in enumerate(tool_calls))
 
 
@@ -1970,6 +2070,33 @@ class _PendingTools:
         self.next_slot = 0
         self.unassigned = 0
         self.collisions: set[str] = set()
+        self.non_reads: dict[str, int] = {}
+        # Slots predating an ambiguous reply cannot safely be shown as pending.
+        # An ID collision only invalidates its bucket, not unrelated later work.
+        self.uncertain_before = 0
+        self.uncertain_ids: dict[str, int] = {}
+        self.read_only = False
+        self.anonymous_gap = False
+
+    def break_alignment(self) -> None:
+        """A damaged row can hide a receipt. Never shift positional matches across it."""
+        self.anonymous_gap = True
+        if "" in self.slots:
+            self.collisions.add("")
+        self.uncertain_before = self.next_slot
+
+    def outstanding(self) -> list[dict[str, Any]]:
+        """Summarize at most six proven live calls, only when rendering a card."""
+        known = []
+        for slot, (_, call) in self.calls.items():
+            if slot < self.uncertain_before:
+                continue
+            ident = _tool_id(call, call=True)
+            if ident is not None and slot >= self.uncertain_ids.get(ident, 0):
+                known.append(call)
+                if len(known) == 6:
+                    break
+        return known
 
     def start(self, step: int, calls: list[dict[str, Any]]) -> None:
         # Anonymous slots are positional only within a single batch. If one
@@ -1978,30 +2105,63 @@ class _PendingTools:
         if "" in self.slots:
             self.collisions.add("")
         for i, ident in _tool_result_slots(calls):
+            if ident is None:
+                # Preserve an inert slot rather than guessing an alias or
+                # sliding an anonymous result onto the next question.
+                for field in ("id", "tool_call_id", "toolCallId"):
+                    alias = calls[i].get(field)
+                    if isinstance(alias, str) or type(alias) is int:
+                        self.collisions.add(str(alias))
+                ident = ""
+                self.collisions.add(ident)
+            if not ident and self.anonymous_gap:
+                self.collisions.add("")
             if ident and ident in self.slots:
                 self.collisions.add(ident)
+            if calls[i].get("name") != "read_file":
+                self.non_reads[ident] = self.non_reads.get(ident, 0) + 1
             self.calls[self.next_slot] = (step, calls[i])
             self.slots.setdefault(ident, deque()).append((self.next_slot, ident))
             self.next_slot += 1
 
     def take(self, obj: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+        self.read_only = False
         if not self.slots:
             return None
-        ident = str(obj.get("tool_call_id") or obj.get("toolCallId") or "")
+        ident = _tool_id(obj)
+        if ident is None:
+            self.break_alignment()
+            return None
         bucket = self.slots.get(ident)
         match = None
         if not ident and (self.unassigned or not bucket or len(self.slots) > 1):
+            self.read_only = not self.non_reads
             self.unassigned += 1
+            self.uncertain_before = self.next_slot
         elif bucket:
-            idx = _generic_tool_index(obj, bucket)
+            # Even a collision can prove the result is a read, without proving
+            # which path it read. Retain mixed kinds until the whole bucket drains.
+            self.read_only = ident not in self.non_reads
+            idx = _generic_tool_index(obj, bucket, ident)
             if idx is None:
                 return None
             match = self.calls.pop(idx)
             if ident in self.collisions:
+                self.uncertain_ids[ident] = self.next_slot
                 match = None
+            else:
+                # A positional match in a mixed batch has stronger evidence
+                # than the conservative classification of its entire bucket.
+                self.read_only = match[1].get("name") == "read_file"
+                if not self.read_only:
+                    self.non_reads[ident] -= 1
+                    if not self.non_reads[ident]:
+                        del self.non_reads[ident]
             if not bucket:
                 del self.slots[ident]
                 self.collisions.discard(ident)
+                self.non_reads.pop(ident, None)
+                self.uncertain_ids.pop(ident, None)
         if self.unassigned and self.unassigned == len(self.calls):
             # All remaining calls received results but their pairing is
             # unknowable. Do not let them taint subsequent clean batches.
@@ -2016,7 +2176,10 @@ class _PendingTools:
         self.calls.clear()
         self.slots.clear()
         self.collisions.clear()
+        self.non_reads.clear()
+        self.uncertain_ids.clear()
         self.unassigned = 0
+        self.anonymous_gap = False
 
 
 def _record_confirmed_result(
@@ -2030,8 +2193,11 @@ def _record_confirmed_result(
         path = str(args.get("Path") or "").strip().strip('"')
         ft = files.get(norm_path_key(path))
         if ft and ft.last_modified_step <= call_step and _is_successful_read_result(status, content):
-            _record_read(ft, _parse_pos_int(args.get("StartLine")), _parse_pos_int(args.get("EndLine")),
-                         content, call_step)
+            start, end = (_parse_pos_int(args.get(key)) for key in ("StartLine", "EndLine"))
+            if ((args.get("StartLine") not in (None, "") and start is None)
+                    or (args.get("EndLine") not in (None, "") and end is None)):
+                return None
+            _record_read(ft, start, end, content, call_step)
         return None
     if status != "DONE":
         return None
@@ -2066,6 +2232,68 @@ def _record_confirmed_result(
     return path
 
 
+def _agent_key(cid: str) -> str:
+    return cid.lower() if SUBAGENT_ID_RE.fullmatch(cid) else cid
+
+
+def _pending_swarm_add(agents: dict[str, SubagentRecord], args: dict[str, Any], step: int) -> str:
+    name = str(args.get("name") or "worker")
+    cid = f"swarm:{name}"
+    agents[cid] = SubagentRecord(
+        cid=cid, role=name, subagent_type="swarm-worker", spawn_step=step, last_step=step,
+        status=f"Pending add @ step {step}", is_running=False,
+        prompt_head=norm_ws_text(str(args.get("brief") or ""))[:140], pending_add=args,
+    )
+    return cid
+
+
+def _apply_agent_result(agents: dict[str, SubagentRecord], call: dict[str, Any], call_step: int,
+                        res_step: int, content: str, status: str) -> SubagentRecord | None:
+    args = call.get("args") or {}
+    if call.get("name") == "swarm" and args.get("action") == "add":
+        worker = agents.get("swarm:" + str(args.get("name") or "worker"))
+        if worker and worker.pending_add is args and worker.last_step <= call_step:
+            worker.pending_add = None
+            if status == "DONE":
+                worker.status = f"Added @ step {call_step}"
+                worker.is_running = True
+                worker.last_step = res_step
+            elif worker.spawn_step == call_step and status:
+                worker.status = f"Add {status} @ step {res_step}"
+                worker.last_step = res_step
+        return None
+    if status == "DONE" and call.get("name") == "send_message":
+        recipient = str(args.get("Recipient") or "").strip()
+        agent = agents.get(_agent_key(recipient))
+        if agent and agent.last_step <= call_step:
+            agent.last_step = call_step
+            agent.status = f"Messaged @ step {call_step}"
+            agent.is_running = True
+        return None
+    if status != "DONE" or call.get("name") != "invoke_subagent":
+        return None
+    match = SUBAGENT_CREATED_RE.search(content)
+    if not match:
+        return None
+    cid = match.group(1)
+    key = _agent_key(cid)
+    agent = agents.get(key)
+    if agent is not None and agent.last_step > call_step:
+        # The worker may have replied before its creation receipt arrived.
+        agent.spawn_step = call_step
+        agent.role = str(args.get("Role") or "subagent")
+        agent.subagent_type = str(args.get("TypeName") or "subagent")
+        agent.prompt_head = norm_ws_text(str(args.get("Prompt") or ""))[:140]
+        return agent
+    agents[key] = SubagentRecord(
+        cid=cid, role=str(args.get("Role") or "subagent"),
+        subagent_type=str(args.get("TypeName") or "subagent"),
+        spawn_step=call_step, last_step=res_step, status="Running",
+        prompt_head=norm_ws_text(str(args.get("Prompt") or ""))[:140],
+    )
+    return agents[key]
+
+
 def _planner_calls(raw: Any) -> list[dict[str, Any]]:
     """Keep corrupt slots inert, not removed: dropping one shifts anonymous replies."""
     if not isinstance(raw, list):
@@ -2078,18 +2306,27 @@ def _planner_calls(raw: Any) -> list[dict[str, Any]]:
         args = call.get("args", {})
         if not isinstance(call.get("name"), str) or not isinstance(args, dict):
             call = {**call, "name": "?", "args": {}}
-        elif (("Path" in args and not isinstance(args["Path"], str))
-              or ("CommandLine" in args and not isinstance(args["CommandLine"], str))
-              or ("questions" in args and not isinstance(args["questions"], list))):
-            call = {**call, "args": {}}
+        else:
+            for key, kind in (("Path", str), ("CommandLine", str), ("questions", list)):
+                if key in args and not isinstance(args[key], kind):
+                    args = args.copy()
+                    args.pop(key)
+                    call = {**call, "args": args}
+            if "Path" in args:
+                path = args["Path"].strip().strip('"')
+                if path != args["Path"]:
+                    call = {**call, "args": {**args, "Path": path}}
         calls.append(call)
     return calls
 
 
-def _observe_tool_step(results: _PendingTools, obj: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+def _observe_tool_step(results: _PendingTools, obj: dict[str, Any],
+                       calls: list[dict[str, Any]] | None = None) -> tuple[int, dict[str, Any]] | None:
     """Track receipts even outside the requested archive range or search filter."""
+    results.read_only = False
     kind = obj.get("type")
     if kind == "USER_INPUT":
+        results.anonymous_gap = False
         results.start(obj["step_index"], [])
     elif kind == "SYSTEM_MESSAGE" and results.requires_replay():
         outer = parse_outer_system_message(str(obj.get("content") or ""))
@@ -2097,9 +2334,8 @@ def _observe_tool_step(results: _PendingTools, obj: dict[str, Any]) -> tuple[int
             # Missing pre-restart receipts cannot belong to a later batch.
             results.clear()
     elif kind == "PLANNER_RESPONSE" and obj.get("tool_calls"):
-        # Only normalize the decoded replay view. Hashing and --step use the original.
-        obj["tool_calls"] = _planner_calls(obj["tool_calls"])
-        results.start(obj["step_index"], obj["tool_calls"])
+        # Preserve the original JSON for search, verbose expansion and lossless paging.
+        results.start(obj["step_index"], calls if calls is not None else _planner_calls(obj["tool_calls"]))
     elif kind == "GENERIC" and (obj.get("status") != "RUNNING" or BG_TASK_ID_RE.search(str(obj.get("content") or ""))):
         return results.take(obj)
     return None
@@ -2131,7 +2367,7 @@ def _make_tool_arc(call: int, result: int, sig: str, status: str, raw: str, task
 def _record_tool_arc(
     call: int, step: int, sig: str, status: str, content: str, command: bool,
     running: dict[str, dict[str, Any]], closed: list[dict[str, Any]] | deque[dict[str, Any]],
-    *, include_result: bool, matched: tuple[int, dict[str, Any]] | None, names: list[str],
+    *, include_result: bool, read_only: bool,
 ) -> None:
     if status == "RUNNING":
         match = BG_TASK_ID_RE.search(content)
@@ -2139,9 +2375,7 @@ def _record_tool_arc(
             tid = match.group(1)
             running[tid] = _make_tool_arc(call, step, sig, status, content, tid, command=command)
     elif include_result:
-        only_reads = (matched[1].get("name") == "read_file" if matched else
-                      bool(names) and all(name == "read_file" for name in names))
-        if status == "ERROR" or (content and not only_reads):
+        if status == "ERROR" or (content and not read_only):
             closed.append(_make_tool_arc(call, step, sig, status, content, command=command))
 
 
@@ -2163,7 +2397,7 @@ def _close_background_tasks(
         closed.append({**arc, "res_step": step, "status": "STOPPED (server restart)"})
     running.clear()
     for agent in subagents.values():
-        if agent.is_running:
+        if agent.is_running or agent.status.startswith("Pending add @"):
             agent.last_step = step
             agent.status = f"Stopped (server restart @ step {step})"
             agent.is_running = False
@@ -2297,7 +2531,7 @@ def _locate_checkpoint_and_guard(full_path: Path, up_to_checkpoint_step: int | N
                 continue
             try:
                 obj = json.loads(raw.decode("utf-8", "replace"))
-            except json.JSONDecodeError:
+            except ValueError:
                 continue
             if not isinstance(obj, dict):
                 continue
@@ -2330,7 +2564,8 @@ def _canonical_step(record: dict[str, Any]) -> bytes:
     return json.dumps(record, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
 
 
-def _prefix_digest_up_to(full_path: Path, byte_limit: int, checkpoint: int) -> str | None:
+def _prefix_digest_up_to(full_path: Path, byte_limit: int, checkpoint: int,
+                         checkpoint_sha: str | None = None) -> str | None:
     """Verify the boundary too: late rows can follow an unchanged saved prefix."""
     try:
         if byte_limit < 0 or full_path.stat().st_size <= byte_limit:
@@ -2349,7 +2584,8 @@ def _prefix_digest_up_to(full_path: Path, byte_limit: int, checkpoint: int) -> s
                     continue
                 record = json.loads(raw)
                 if (isinstance(record, dict) and record.get("type") == "CHECKPOINT"
-                        and record.get("step_index") == checkpoint):
+                        and record.get("step_index") == checkpoint
+                        and (not checkpoint_sha or hashlib.sha256(_canonical_step(record)).hexdigest() == checkpoint_sha)):
                     return h.hexdigest()
                 break
     except (OSError, ValueError):
@@ -2414,6 +2650,125 @@ def _load_verified_capture(cap_path: Path, expected_sha256: str | None = None) -
     return doc, actual
 
 
+def _fork_segment_key(seg: dict[str, Any]) -> bytes:
+    # The compact and full files can contain identical inherited history.
+    # Physical source selection belongs to prefix checks, not delivery identity.
+    return _canonical_step({key: seg[key] for key in ("cid", "min_step", "max_step")})
+
+
+def _fork_digest(ancestors: list[dict[str, Any]], stamps: list | None = None, *,
+                 legacy_segments: list | None = None) -> str:
+    """Hash only the inherited rows. Require the actual end of every segment."""
+    if not ancestors:
+        return ""
+    digest = hashlib.sha256()
+    for i, seg in enumerate(ancestors):
+        key = _fork_segment_key(seg)
+        if legacy_segments is not None:
+            # Older digests included the physical path. Hash that metadata only;
+            # always read the independently resolved local segment below.
+            old = legacy_segments[i]
+            if not isinstance(old, dict) or any(old.get(k) != seg[k] for k in ("cid", "min_step", "max_step")):
+                raise ValueError("Different fork lineage")
+            key = _canonical_step(old)
+        digest.update(key)
+        prefix = hashlib.sha256()
+        with Path(seg["path"]).open("rb") as source:
+            for raw in source:
+                prefix.update(raw)
+                obj = _parse_archive_step(raw.decode("utf-8", "replace"))
+                if obj is None or obj["step_index"] < seg["min_step"]:
+                    continue
+                if obj["step_index"] > seg["max_step"]:
+                    raise ValueError("Missing inherited boundary")
+                digest.update(_canonical_step(obj))
+                if obj["step_index"] == seg["max_step"]:
+                    if stamps is not None:
+                        stamps.append([seg, source.tell(), prefix.hexdigest()])
+                    break
+            else:
+                raise ValueError("Incomplete fork segment")
+    return digest.hexdigest()
+
+
+def _fork_hints_stamp(full_path: Path) -> list:
+    root = full_path.parents[4]
+    stamp = []
+    for name in ("history.jsonl", "conversation_summaries.db", "conversation_summaries.db-wal"):
+        try:
+            st = (root / name).stat()
+            stamp.append([st.st_size, st.st_mtime_ns])
+        except FileNotFoundError:
+            stamp.append(None)
+    return stamp
+
+
+def _unchanged_fork_prefixes(full_path: Path, record: dict, ancestors: list) -> bool:
+    """Fast path: verify exact inherited bytes, not mtime or the growing tail."""
+    stamps = record.get("fork_stamps")
+    if (not isinstance(stamps, list) or len(stamps) != len(ancestors)
+            or len(full_path.parts) < 5 or record.get("fork_hints") != _fork_hints_stamp(full_path)):
+        return False
+    brain = full_path.parents[3]
+    for seg, evidence in zip(ancestors, stamps):
+        if (not isinstance(seg, dict) or not isinstance(evidence, list) or len(evidence) != 3
+                or evidence[0] != seg or type(evidence[1]) is not int or evidence[1] <= 0):
+            return False
+        cid = seg.get("cid")
+        if not isinstance(cid, str) or Path(cid).name != cid or cid in ("", ".", ".."):
+            return False
+        path = brain / cid / ".system_generated" / "logs" / "transcript_full.jsonl"
+        if not path.is_file():
+            path = path.with_name("transcript.jsonl")
+        if str(path) != seg.get("path") or path.resolve(strict=True).parents[3] != brain.resolve():
+            return False
+        digest = hashlib.sha256()
+        left = evidence[1]
+        with path.open("rb") as source:
+            while left:
+                data = source.read(min(left, 256 * 1024))
+                if not data:
+                    return False
+                digest.update(data)
+                left -= len(data)
+            if not data.endswith(b"\n") and source.read(1) not in (b"", b"\n", b"\r"):
+                return False
+        if digest.hexdigest() != evidence[2]:
+            return False
+    return True
+
+
+def _fork_matches(
+    full_path: Path, record: dict[str, Any], ancestors: list[dict[str, Any]] | None = None,
+    *, cached_ancestors: Any = None,
+) -> bool:
+    """Verify only the inherited ranges, never paths supplied by a capture."""
+    try:
+        if ancestors is None:
+            if (cached_ancestors and not record.get("fork_incomplete")
+                    and _unchanged_fork_prefixes(full_path, record, cached_ancestors)):
+                return True
+            ancestors = resolve_fork_ancestors(full_path, cached_ancestors)
+        stamps: list = []
+        digest = _fork_digest(ancestors, stamps)
+        expected = record.get("fork_sha256", "")
+        if digest != expected:
+            legacy = record.get("fork_lineage")
+            previous = legacy[:-1] if isinstance(legacy, list) else cached_ancestors
+            if (not expected or not previous or len(previous) != len(ancestors)
+                    or _fork_digest(ancestors, legacy_segments=previous) != expected):
+                return False
+        if cached_ancestors:
+            record["fork_sha256"] = digest
+            record["fork_stamps"] = stamps
+            record["fork_hints"] = _fork_hints_stamp(full_path)
+            if isinstance(cached_ancestors, list):
+                cached_ancestors[:] = ancestors
+        return True
+    except (OSError, ValueError, IndexError):
+        return False
+
+
 def _load_previous_capture_if_verified(
     full_path: Path,
     sealed_cache: dict[str, Any] | None,
@@ -2445,18 +2800,22 @@ def _load_previous_capture_if_verified(
                 # Pre-fix v2 snapshots may contain unconfirmed writes/answers.
                 # An unfinished call also needs its original result slots replayed.
                 if (meta.get("pending_results") is not False or not meta.get("history_sha256")
-                        or meta.get("result_matching_revision") != 2 or meta.get("replay_background")):
+                        or meta.get("result_matching_revision") != 5 or meta.get("replay_background")):
                     return None
                 if meta.get("conversation_id") != cur_cid:
                     return None
                 saved_lineage = meta.get("fork_lineage")
                 if isinstance(saved_lineage, list) and saved_lineage[:-1] != segments[:-1]:
                     return None
+                stamps: list = []
+                if len(segments) > 1 and _fork_digest(segments[:-1], stamps) != meta.get("fork_sha256"):
+                    return None
                 if (type(prefix_bytes) is not int or not isinstance(prefix_sha, str) or not prefix_sha
                         or meta.get("checkpoint") != up_to + 1
-                        or _prefix_digest_up_to(full_path, prefix_bytes, up_to + 1) != prefix_sha):
+                        or _prefix_digest_up_to(full_path, prefix_bytes, up_to + 1,
+                                                meta.get("checkpoint_sha256")) != prefix_sha):
                     return None
-                return {"kind": "capture", "up_to_step": up_to, "doc": doc}
+                return {"kind": "capture", "up_to_step": up_to, "doc": doc, "fork_stamps": stamps}
             except (OSError, ValueError, AttributeError):
                 return None
 
@@ -2490,6 +2849,8 @@ def build_rehydration(
     *,
     require_exact_checkpoint: bool = False,
     explicit_subagent: bool | None = None,
+    parent_ids: tuple[str, ...] = (),
+    role_cache: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]] | None:
     checkpoints, target_cp_content, is_already_done = _locate_checkpoint_and_guard(full_path, up_to_checkpoint_step)
     if not checkpoints:
@@ -2514,8 +2875,15 @@ def build_rehydration(
     ws_dirs = _resolve_workspace_dirs(full_path, workspace_paths)
     native_cp_users = parse_native_checkpoint_users(target_cp_content)
     is_subagent = explicit_subagent
+    inherited = None
+    if is_subagent is not False:
+        inherited = _verified_worker_context(full_path, role_cache or sealed_cache, target_cp)
+        if inherited is not None and parent_ids and parent_ids != tuple(inherited["parent_ids"]):
+            inherited = None  # A new explicit parent supersedes any old binding.
+        if inherited is not None:
+            is_subagent, parent_ids = True, tuple(inherited["parent_ids"])
     if is_subagent is None:
-        is_subagent = "# Parent Agent Messages" in target_cp_content or detect_subagent_transcript(full_path) is True
+        is_subagent = _parent_checkpoint(target_cp_content) or detect_subagent_transcript(full_path) is True
 
     # Lossless multi-checkpoint reuse via verified immutable capture (or safe legacy fallback).
     sealed_step = -1
@@ -2530,7 +2898,8 @@ def build_rehydration(
     open_bg_tasks: dict[str, dict[str, Any]] = {}
 
     prior = _load_previous_capture_if_verified(full_path, sealed_cache, target_cp, cur_cid, segments)
-    if prior is not None and prior["doc"]["meta"].get("is_subagent") != is_subagent:
+    if prior is not None and (prior["doc"]["meta"].get("is_subagent") != is_subagent
+                              or prior["doc"]["meta"].get("parent_ids") != list(parent_ids)):
         # A stale worker snapshot may contain a synthetic parent brief instead of a user request.
         prior = None
     if prior is not None:
@@ -2561,7 +2930,7 @@ def build_rehydration(
             for sb_d in pdoc.get("subagents") or []:
                 if isinstance(sb_d, dict) and sb_d.get("cid"):
                     sb_obj = SubagentRecord.from_dict(sb_d)
-                    subagents[sb_obj.cid] = sb_obj
+                    subagents[_agent_key(sb_obj.cid)] = sb_obj
             for saved_arc in pdoc.get("tool_arcs") or []:
                 if not isinstance(saved_arc, dict) or type(saved_arc.get("res_step")) is not int:
                     continue
@@ -2598,20 +2967,18 @@ def build_rehydration(
             for sb_d in sc.get("subagents") or []:
                 if isinstance(sb_d, dict) and sb_d.get("cid"):
                     sb_obj = SubagentRecord.from_dict(sb_d)
-                    subagents[sb_obj.cid] = sb_obj
+                    subagents[_agent_key(sb_obj.cid)] = sb_obj
 
     dialogue_raw: list[tuple[int, str, str, str]] = []  # (step_idx, role, rendered_entry, raw_text)
-    pending_subagent_spawns: list[tuple[int, str, str, str]] = []
     pending_tools: list[str] = []
-    last_call_step = -1
-    last_call_sig = ""
-    last_tool_calls_meta: list[str] = []
-    parent_brief_captured = any(True for _ in user_messages) if is_subagent else False
+    parent_brief_captured = any(not anc and text.startswith("[Parent Agent Brief] ")
+                                for _, text, anc in user_messages)
 
     cur_ep: EpisodeSummary | None = None
     next_ep_id = (episodes[-1].ep_id + 1) if episodes else 1
     seen_basenames: dict[str, dict[str, str]] = {}
     prefix_bytes_at_cp = 0
+    checkpoint_sha = ""
     history = hashlib.sha256()
 
     def _ep_file_label(path_str: str) -> str:
@@ -2641,6 +3008,9 @@ def build_rehydration(
             episodes.append(cur_ep)
             cur_ep = None
 
+    fork_stamps = prior["fork_stamps"] if prior else []
+    fork_incomplete = segments[0]["min_step"] > 0
+    fork_history = hashlib.sha256()
     for seg_idx, seg in enumerate(segments):
         results = _PendingTools()
         seg_path = Path(seg["path"])
@@ -2650,6 +3020,9 @@ def build_rehydration(
         is_ancestor_seg = not is_last_seg
         if (seg_min > seg_max and not is_last_seg) or not seg_path.is_file():
             continue
+        if is_ancestor_seg:
+            fork_history.update(_fork_segment_key(seg))
+            inherited_prefix = hashlib.sha256()
         if seg_idx > 0 and int(seg["min_step"]) > sealed_step:
             _flush_ep(seg_min - 1)
             fork_banner = f"--- [/fork branch {str(segments[seg_idx - 1]['cid'])[:8]} -> {str(seg['cid'])[:8]} @ step {seg['min_step']}] ---"
@@ -2660,20 +3033,20 @@ def build_rehydration(
 
         with open(seg_path, "rb") as fb:
             for raw_line in fb:
+                if is_ancestor_seg:
+                    inherited_prefix.update(raw_line)
                 if not raw_line.strip():
                     continue
                 line = raw_line.decode("utf-8", errors="replace")
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
+                obj = _parse_archive_step(line, results)
+                if obj is None:
                     continue
-                step_idx = obj.get("step_index") if isinstance(obj, dict) else None
-                if type(step_idx) is not int or step_idx < 0:
-                    continue
+                step_idx = obj["step_index"]
                 if is_last_seg and step_idx == target_cp and obj.get("type") == "CHECKPOINT":
                     # Include skipped malformed lines in the raw prefix so that repairing
                     # one invalidates the snapshot, without losing the valid checkpoint.
                     prefix_bytes_at_cp = fb.tell() - len(raw_line)
+                    checkpoint_sha = hashlib.sha256(_canonical_step(obj)).hexdigest()
                     break
                 if is_last_seg and step_idx <= seg_max:
                     history.update(_canonical_step(obj))
@@ -2681,8 +3054,13 @@ def build_rehydration(
                     continue
                 if step_idx > seg_max:
                     break
+                if is_ancestor_seg:
+                    fork_history.update(_canonical_step(obj))
+                    if step_idx == seg_max:
+                        fork_stamps.append([seg, fb.tell(), inherited_prefix.hexdigest()])
                 stype = obj.get("type")
-                matched = _observe_tool_step(results, obj)
+                tcs = _planner_calls(obj.get("tool_calls")) if stype == "PLANNER_RESPONSE" else None
+                matched = _observe_tool_step(results, obj, tcs)
                 if stype == "USER_INPUT":
                     utext = extract_user_text(str(obj.get("content") or ""))
                     if utext:
@@ -2693,39 +3071,24 @@ def build_rehydration(
                         user_messages.append((step_idx, utext, is_ancestor_seg))
                         dialogue_raw.append((step_idx, "user", f"[Step {step_idx} | User]:\n{utext}", utext))
                     pending_tools.clear()
-                    last_tool_calls_meta.clear()
                 elif stype == "PLANNER_RESPONSE":
                     _ensure_ep(step_idx)
-                    tcs = obj.get("tool_calls") or []
-                    last_tool_calls_meta = [str(tc.get("name") or "?") for tc in tcs]
                     if tcs:
                         sig = summarize_tool_calls(tcs)
                         pending_tools.append(sig)
-                        last_call_step = step_idx
-                        last_call_sig = sig
                         for tc in tcs:
                             tname = str(tc.get("name") or "")
                             args = tc.get("args") or {}
                             if tname == "invoke_subagent":
-                                role = str(args.get("Role") or "subagent")
-                                stp = str(args.get("TypeName") or "subagent")
-                                phead = norm_ws_text(str(args.get("Prompt") or ""))[:140]
-                                pending_subagent_spawns.append((step_idx, role, stp, phead))
                                 if cur_ep is not None:
                                     cur_ep.importance += 15
                             elif tname == "swarm":
                                 act = str(args.get("action") or "")
                                 if act == "add":
-                                    wname = str(args.get("name") or "worker")
-                                    wbrief = norm_ws_text(str(args.get("brief") or ""))[:140]
-                                    subagents[f"swarm:{wname}"] = SubagentRecord(
-                                        cid=f"swarm:{wname}", role=wname, subagent_type="swarm-worker",
-                                        spawn_step=step_idx, last_step=step_idx,
-                                        status=f"Added @ step {step_idx}", prompt_head=wbrief,
-                                    )
+                                    worker_id = _pending_swarm_add(subagents, args, step_idx)
                                     if cur_ep is not None:
                                         cur_ep.importance += 15
-                                        cur_ep.subagents.append(f"swarm:{wname}")
+                                        cur_ep.subagents.append(worker_id)
                             elif tname in ("ask_question", "edit_file", "write_file", "send_message"):
                                 continue  # update decisions and file metadata only after success
                             elif tname == "run_command":
@@ -2789,9 +3152,9 @@ def build_rehydration(
                 elif stype == "GENERIC":
                     _ensure_ep(step_idx)
                     gcontent = str(obj.get("content") or "")
-                    command = _uses_command_header(matched)
+                    command = not results.read_only and _uses_command_header(matched)
                     status_str = _tool_status(gcontent, str(obj.get("status") or ""), command=command)
-                    call_step, call_sig = last_call_step, last_call_sig
+                    call_step, call_sig = -1, ""
                     if matched:
                         call_step, call = matched
                         call_sig = summarize_tool_calls([call])
@@ -2811,32 +3174,16 @@ def build_rehydration(
                                     cur_ep.mod_files.append(label)
                         if len(decisions) > before and cur_ep is not None:
                             cur_ep.importance += 20
-                        if status_str == "DONE" and call.get("name") == "send_message":
-                            recipient = str((call.get("args") or {}).get("Recipient") or "").strip()
-                            agent = subagents.get(recipient)
-                            if agent and agent.last_step <= call_step:
-                                agent.last_step = call_step
-                                agent.status = f"Messaged @ step {call_step}"
-                                agent.is_running = True
+                        spawn = _apply_agent_result(subagents, call, call_step, step_idx, gcontent, status_str)
+                        if spawn and cur_ep is not None:
+                            cur_ep.subagents.append(f"{spawn.role}({spawn.cid[:8]})")
                     if status_str == "ERROR" and cur_ep is not None:
                         cur_ep.importance += 20
                         cur_ep.error_steps.append(step_idx)
-                    if pending_subagent_spawns and '"conversationId"' in gcontent:
-                        m_sub = SUBAGENT_CREATED_RE.search(gcontent)
-                        if m_sub:
-                            scid = m_sub.group(1)
-                            sp_step, srole, stp, phead = pending_subagent_spawns.pop(0)
-                            subagents[scid] = SubagentRecord(
-                                cid=scid, role=srole, subagent_type=stp,
-                                spawn_step=sp_step, last_step=step_idx,
-                                status="Running", prompt_head=phead,
-                            )
-                            if cur_ep is not None:
-                                cur_ep.subagents.append(f"{srole}({scid[:8]})")
                     recent = is_last_seg and step_idx >= max(seg_min, target_cp - 10)
                     _record_tool_arc(
                         call_step, step_idx, call_sig, status_str, gcontent, command, open_bg_tasks, recent_tool_arcs,
-                        include_result=recent, matched=matched, names=last_tool_calls_meta,
+                        include_result=recent, read_only=results.read_only,
                     )
                 elif stype == "SYSTEM_MESSAGE":
                     scontent = str(obj.get("content") or "")
@@ -2847,52 +3194,51 @@ def build_rehydration(
                     reply_body = reply_body.strip()
                     if _close_background_tasks(sender_id, reply_body, str(obj.get("status") or ""), step_idx,
                                                open_bg_tasks, recent_tool_arcs, subagents):
-                        if sender_id.lower() == "system":
-                            pending_subagent_spawns.clear()
                         continue
-                    if sender_id in {cur_cid, str(seg["cid"])} or reply_body.startswith("[swarm] new board message"):
+                    sender_key = sender_id.lower()
+                    if (sender_key in {cur_cid.lower(), str(seg["cid"]).lower(), "system"}
+                            or reply_body.startswith("[swarm] new board message")):
                         continue
-                    if SUBAGENT_ID_RE.fullmatch(sender_id):
-                        if is_subagent and not parent_brief_captured and step_idx <= 4:
-                            parent_brief_captured = True
-                            _flush_ep(step_idx - 1)
-                            title_snip = norm_ws_text(reply_body)[:72]
-                            cur_ep = EpisodeSummary(next_ep_id, step_idx, step_idx, f'"{title_snip}"', 70)
-                            next_ep_id += 1
-                            user_messages.append((step_idx, f"[Parent Agent Brief] {reply_body}", is_ancestor_seg))
-                            dialogue_raw.append(
-                                (step_idx, "user", f"[Step {step_idx} | Parent Agent]:\n{reply_body}", reply_body)
+                    # Explicit parent evidence applies only to this branch.
+                    # Never guess between conflicting senders. Older hosts may
+                    # provide only an unwrapped assignment near startup.
+                    brief = ""
+                    if is_subagent and is_last_seg:
+                        if parent_ids:
+                            if parent_ids == (sender_key,):
+                                brief = reply_body
+                        elif not parent_brief_captured and step_idx <= 4:
+                            if SUBAGENT_ID_RE.fullmatch(sender_id):
+                                brief = reply_body
+                            elif not outer and obj.get("source") != "SYSTEM":
+                                brief = re.sub(r"\s*</SYSTEM_MESSAGE>\s*\Z", "", strip_system_wrapper(scontent)).strip()
+                    if brief and not brief.startswith(("[Notice]", "[Message]", "[swarm] new board message")):
+                        parent_brief_captured = True
+                        _flush_ep(step_idx - 1)
+                        title_snip = norm_ws_text(brief)[:72]
+                        cur_ep = EpisodeSummary(next_ep_id, step_idx, step_idx, f'"{title_snip}"', 70)
+                        next_ep_id += 1
+                        user_messages.append((step_idx, f"[Parent Agent Brief] {brief}", False))
+                        dialogue_raw.append((step_idx, "user", f"[Step {step_idx} | Parent Agent]:\n{brief}", brief))
+                    elif SUBAGENT_ID_RE.fullmatch(sender_id) and sender_key not in parent_ids:
+                        rec = subagents.get(sender_key)
+                        if rec is None:
+                            rec = SubagentRecord(
+                                cid=sender_id, role="subagent", subagent_type="agent",
+                                spawn_step=step_idx, last_step=step_idx,
                             )
-                        else:
-                            rec = subagents.get(sender_id)
-                            if rec is None:
-                                rec = SubagentRecord(
-                                    cid=sender_id, role="subagent", subagent_type="agent",
-                                    spawn_step=step_idx, last_step=step_idx,
-                                )
-                                subagents[sender_id] = rec
-                            rec.last_step = step_idx
-                            rec.status = f"Completed/Replied @ step {step_idx}"
-                            rec.reply_excerpt = reply_body
-                            rec.is_running = False
-                    elif is_subagent and not parent_brief_captured and step_idx <= 4:
-                        body_clean = strip_system_wrapper(scontent)
-                        body_clean = re.sub(r"\s*</SYSTEM_MESSAGE>\s*\Z", "", body_clean).strip()
-                        if body_clean and not body_clean.startswith("[swarm] new board message"):
-                            parent_brief_captured = True
-                            _flush_ep(step_idx - 1)
-                            title_snip = norm_ws_text(body_clean)[:72]
-                            cur_ep = EpisodeSummary(next_ep_id, step_idx, step_idx, f'"{title_snip}"', 70)
-                            next_ep_id += 1
-                            user_messages.append((step_idx, f"[Parent Agent Brief] {body_clean}", is_ancestor_seg))
-                            dialogue_raw.append(
-                                (step_idx, "user", f"[Step {step_idx} | Parent Agent]:\n{body_clean}", body_clean)
-                            )
+                            subagents[sender_key] = rec
+                        rec.last_step = step_idx
+                        rec.status = f"Completed/Replied @ step {step_idx}"
+                        rec.reply_excerpt = reply_body
+                        rec.is_running = False
 
     _flush_ep(target_cp - 1)
     _disambiguate_episode_names(episodes, seen_basenames)
-    if pending_tools:
-        tline = f"[Pre-Compaction In-Progress Tools]: {' -> '.join(pending_tools[:6])}"
+    outstanding = results.outstanding()
+    if outstanding:
+        # Dialogue summaries include closed calls. Only unmatched slots are in flight.
+        tline = f"[Pre-Compaction In-Progress Tools]: {summarize_tool_calls(outstanding)}"
         dialogue_raw.append((target_cp - 1, "tools", tline, tline))
 
     # Build immutable structured checkpoint capture BEFORE formatting model view (LoopX Capture-First rule).
@@ -2952,22 +3298,28 @@ def build_rehydration(
     replay_background = (any(a["task_id"] for a in recent_tool_arcs[:-8])
                          and any(not a["task_id"] for a in recent_tool_arcs[-8:]))
 
-    prefix_sha = _prefix_digest_up_to(full_path, prefix_bytes_at_cp, target_cp)
-    if not prefix_sha:
+    prefix_sha = _prefix_digest_up_to(full_path, prefix_bytes_at_cp, target_cp, checkpoint_sha)
+    if not prefix_sha or len(fork_stamps) != len(resolved_ancestors):
         return None
+    fork_sha = (prior["doc"]["meta"]["fork_sha256"] if prior and resolved_ancestors
+                else fork_history.hexdigest())
     capture_doc: dict[str, Any] = {
         "schema_version": CAPTURE_SCHEMA_VERSION,
         "meta": {
             "conversation_id": cur_cid,
             "checkpoint": target_cp,
             "is_subagent": is_subagent,
+            "parent_ids": list(parent_ids),
             "profile": active_profile,
             "fork_lineage": segments,
+            **({"fork_sha256": fork_sha} if resolved_ancestors else {}),
+            **({"fork_incomplete": True} if fork_incomplete else {}),
             "transcript_path": str(full_path),
             "transcript_prefix_bytes": prefix_bytes_at_cp,
             "transcript_prefix_sha256": prefix_sha,
             "history_sha256": history.hexdigest(),
-            "result_matching_revision": 2,
+            "checkpoint_sha256": checkpoint_sha,
+            "result_matching_revision": 5,
             "replay_background": replay_background,
             "pending_results": results.requires_replay(),
             "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -3477,13 +3829,27 @@ def build_rehydration(
     # Immutable capture reference replaces lossy sealed_cache truncation for future compactions.
     new_sealed_cache: dict[str, Any] = {
         "up_to_step": target_cp - 1,
+        "is_subagent": is_subagent,
         "lineage_len": len(segments),
+        **({"fork_sha256": fork_sha, "fork_stamps": fork_stamps,
+            "fork_hints": _fork_hints_stamp(full_path)} if resolved_ancestors else {}),
+        **({"fork_incomplete": True} if fork_incomplete else {}),
         "capture_path": str(cap_path) if cap_path else "",
         "capture_sha256": cap_sha,
         "prefix_bytes": prefix_bytes_at_cp,
         "prefix_sha256": prefix_sha,
+        "checkpoint_sha256": checkpoint_sha,
         "history_sha256": history.hexdigest(),
     }
+
+    if is_subagent:
+        # The role has its own lifetime: later cards can be replaced, pruned or
+        # unreadable without revoking the original, still-verifiable assignment.
+        source = inherited if inherited and inherited.get("checkpoint_sha256") else capture_doc["meta"]
+        new_sealed_cache["worker_anchor"] = {k: source[k] for k in (
+            "conversation_id", "checkpoint", "parent_ids", "history_sha256", "checkpoint_sha256",
+            "transcript_prefix_bytes", "transcript_prefix_sha256",
+        )}
 
     return full_msg, {
         "checkpoint": target_cp,
@@ -3516,13 +3882,17 @@ def build_rehydration(
     }
 
 
-def _parse_archive_step(line: str) -> dict[str, Any] | None:
+def _parse_archive_step(line: str, pending: _PendingTools | None = None) -> dict[str, Any] | None:
     try:
         obj = json.loads(line)
-    except json.JSONDecodeError:
-        return None
+    except (ValueError, RecursionError):  # Includes the interpreter's integer conversion limit.
+        obj = None
     index = obj.get("step_index") if isinstance(obj, dict) else None
-    return obj if type(index) is int and index >= 0 else None
+    if type(index) is int and index >= 0:
+        return obj
+    if pending is not None and line.strip():
+        pending.break_alignment()
+    return None
 
 
 def _iter_full_lineage_steps(full_path: Path) -> tuple[str, list[dict[str, Any]]]:
@@ -3566,10 +3936,17 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
             continue
         meta = doc.get("meta") or {}
         prefix_bytes = meta.get("transcript_prefix_bytes")
+        # A legacy capture without fork evidence remains readable, but is
+        # never trusted to skip replay of ancestors on a later compaction.
+        if (meta.get("fork_sha256") or meta.get("fork_incomplete")) and not _fork_matches(full_path, meta):
+            if expected_sha256:
+                raise ValueError("Pinned capture belongs to a different fork revision")
+            break
         # Only compare against the full log, not a compact-only CLI fallback.
         if (full_path.name == "transcript_full.jsonl" and type(prefix_bytes) is int
                 and meta.get("transcript_prefix_sha256")
-                and _prefix_digest_up_to(full_path, prefix_bytes, meta.get("checkpoint")) != meta["transcript_prefix_sha256"]):
+                and _prefix_digest_up_to(full_path, prefix_bytes, meta.get("checkpoint"),
+                                         meta.get("checkpoint_sha256")) != meta["transcript_prefix_sha256"]):
             if expected_sha256:
                 raise ValueError("Pinned capture belongs to a different transcript revision")
             break  # No valid current snapshot: synthesize from the rewritten history.
@@ -3586,13 +3963,10 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
     subagents_map: dict[str, SubagentRecord] = {}
     tool_arcs: list[dict[str, Any]] = []
     ordinary: deque[dict[str, Any]] = deque(maxlen=8)
-    last_tool_calls_meta: list[str] = []
     boundary = 0
     open_bg_tasks: dict[str, dict[str, Any]] = {}
     cur_ep: EpisodeSummary | None = None
     next_ep = 1
-    last_call_step = -1
-    last_call_sig = ""
 
     for seg in segs:
         sp = Path(seg["path"])
@@ -3603,7 +3977,7 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
         is_anc = seg["cid"] != cur_cid
         with open(sp, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
-                obj = _parse_archive_step(line)
+                obj = _parse_archive_step(line, results)
                 if obj is None:
                     continue
                 sidx = obj["step_index"]
@@ -3613,9 +3987,9 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
                     break
                 stype = obj.get("type")
                 boundary = sidx if stype == "CHECKPOINT" else sidx + 1
-                matched = _observe_tool_step(results, obj)
+                tcs = _planner_calls(obj.get("tool_calls")) if stype == "PLANNER_RESPONSE" else None
+                matched = _observe_tool_step(results, obj, tcs)
                 if stype == "USER_INPUT":
-                    last_tool_calls_meta.clear()
                     ut = extract_user_text(str(obj.get("content") or ""))
                     if ut:
                         if cur_ep is not None:
@@ -3628,30 +4002,29 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
                             "is_ancestor": is_anc, "native_covered": False, "text": ut,
                         })
                 elif stype == "PLANNER_RESPONSE":
-                    tcs = obj.get("tool_calls") or []
-                    last_tool_calls_meta = [str(tc.get("name") or "?") for tc in tcs]
                     if tcs:
-                        last_call_step = sidx
-                        last_call_sig = summarize_tool_calls(tcs)
                         for tc in tcs:
                             tname = str(tc.get("name") or "")
                             args = tc.get("args") or {}
                             fp = args.get("Path")
+                            if tname == "swarm" and args.get("action") == "add":
+                                _pending_swarm_add(subagents_map, args, sidx)
                             if isinstance(fp, str) and is_abs_file_path(fp) and tname == "read_file":
                                 pkey = norm_path_key(fp)
                                 ft = files_map.setdefault(pkey, FileTouch(path=fp, last_step=sidx, is_dep=is_dep_path(fp)))
                                 ft.last_step = sidx
                 elif stype == "GENERIC":
                     content = str(obj.get("content") or "")
-                    command = _uses_command_header(matched)
+                    command = not results.read_only and _uses_command_header(matched)
                     status = _tool_status(content, str(obj.get("status") or ""), command=command)
-                    call_step, call_sig = last_call_step, last_call_sig
+                    call_step, call_sig = -1, ""
                     if matched:
                         call_step, call = matched
                         call_sig = summarize_tool_calls([call])
                         _record_confirmed_result(call, call_step, sidx, content, decisions, files_map, status)
+                        _apply_agent_result(subagents_map, call, call_step, sidx, content, status)
                     _record_tool_arc(call_step, sidx, call_sig, status, content, command, open_bg_tasks,
-                                     ordinary, include_result=not is_anc, matched=matched, names=last_tool_calls_meta)
+                                     ordinary, include_result=not is_anc, read_only=results.read_only)
                 elif stype == "SYSTEM_MESSAGE":
                     sc = str(obj.get("content") or "")
                     if is_recall_system_msg(sc) or is_nudge_system_msg(sc):
@@ -3662,13 +4035,18 @@ def _find_or_synthesize_capture(full_path: Path, expected_sha256: str | None = N
                         continue
                     if outer and SUBAGENT_ID_RE.fullmatch(outer[0]):
                         sid, body = outer
-                        if sid in {cur_cid, str(seg["cid"])} or body.strip().startswith("[swarm] new board message"):
+                        if (sid.lower() in {cur_cid.lower(), str(seg["cid"]).lower()}
+                                or body.strip().startswith("[swarm] new board message")):
                             continue
-                        subagents_map[sid] = SubagentRecord(
-                            cid=sid, role="subagent", subagent_type="agent",
-                            spawn_step=sidx, last_step=sidx, status=f"Replied @ step {sidx}",
-                            reply_excerpt=body.strip(), is_running=False,
-                        )
+                        rec = subagents_map.get(sid.lower())
+                        if rec is None:
+                            rec = SubagentRecord(cid=sid, role="subagent", subagent_type="agent",
+                                                 spawn_step=sidx, last_step=sidx)
+                            subagents_map[sid.lower()] = rec
+                        rec.last_step = sidx
+                        rec.status = f"Completed/Replied @ step {sidx}"
+                        rec.reply_excerpt = body.strip()
+                        rec.is_running = False
     if cur_ep is not None:
         episodes.append(cur_ep.to_dict())
 
@@ -3934,7 +4312,7 @@ def _archive_role(obj: dict[str, Any], cid: str, *, command: bool = True) -> tup
             completion = _task_completion(sender, body, status)
             if completion:
                 return "TOOL", completion[1]
-            if (sender != cid and SUBAGENT_ID_RE.fullmatch(sender)
+            if (sender.lower() != cid.lower() and SUBAGENT_ID_RE.fullmatch(sender)
                     and not body.strip().startswith("[swarm] new board message")):
                 return "SUBAGENT", status
     return kind, status
@@ -3959,7 +4337,7 @@ def _format_archive_step(obj: dict[str, Any], verbose: bool = False, cid: str = 
                 tc_json = json.dumps(tcs, ensure_ascii=False)
                 parts.append("Tool calls: " + clip_utf8_head_tail(tc_json, 2400, 0.65, "...[args omitted]..."))
             else:
-                parts.append(f"Tool calls: {summarize_tool_calls(tcs)}")
+                parts.append(f"Tool calls: {summarize_tool_calls(_planner_calls(tcs))}")
         if content.strip():
             cap = 4500 if verbose else 2400
             parts.append(clip_utf8_head_tail(content.strip(), cap, 0.7, "...[response clipped; use `--step N --offset 0` for lossless read]..."))
@@ -4156,7 +4534,7 @@ def cli_expand_range(
             continue
         with open(sp, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
-                obj = _parse_archive_step(line)
+                obj = _parse_archive_step(line, results)
                 if obj is None:
                     continue
                 sidx = obj["step_index"]
@@ -4168,7 +4546,7 @@ def cli_expand_range(
                 if not _in_ranges(sidx):
                     continue
                 rendered = _format_archive_step(obj, verbose=verbose, cid=str(seg["cid"]),
-                                                command=_uses_command_header(matched))
+                                                command=not results.read_only and _uses_command_header(matched))
                 if not rendered:
                     continue
                 rb = utf8_len(rendered) + 2
@@ -4242,7 +4620,7 @@ def cli_search_archive(
         seg_tag = f" (fork:{str(seg['cid'])[:8]})" if seg["cid"] != cur_cid else ""
         with open(sp, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
-                obj = _parse_archive_step(line)
+                obj = _parse_archive_step(line, results)
                 if obj is None:
                     continue
                 sidx = obj["step_index"]
@@ -4254,7 +4632,7 @@ def cli_search_archive(
                 if stype == "CHECKPOINT":
                     continue
                 matched = _observe_tool_step(results, obj)
-                role, status_s = _archive_role(obj, str(seg["cid"]), command=_uses_command_header(matched))
+                role, status_s = _archive_role(obj, str(seg["cid"]), command=not results.read_only and _uses_command_header(matched))
                 if target_type and target_type not in (role, stype):
                     continue
                 if errors_only and status_s != "ERROR":
@@ -4403,6 +4781,7 @@ def save_state(
     checked_prefix_sha256: str | None = None,
     pending_checkpoint: int | None = None,
     pending_sha256: str | None = None,
+    pending_until: int = 0,
     idle_guard: dict[str, Any] | None = None,
 ) -> bool:
     try:
@@ -4417,6 +4796,8 @@ def save_state(
             data["pending_checkpoint"] = pending_checkpoint
             if pending_sha256:
                 data["pending_sha256"] = pending_sha256
+                if pending_until:
+                    data["pending_until"] = pending_until
         if nudge_epoch is not None:
             data["last_nudge_epoch"] = nudge_epoch
         if fork_ancestors:
@@ -4487,34 +4868,39 @@ def _parse_non_neg_int(val: Any) -> int | None:
     return None
 
 
+def _role_bags(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    return [bag for bag in (payload, payload.get("common"), payload.get("metadata")) if isinstance(bag, dict)]
+
+
+def _parent_ids(payload: dict[str, Any], env: dict[str, str]) -> tuple[str, ...]:
+    keys = ("parentConversationId", "parent_conversation_id", "parentSessionId", "parent_session_id")
+    ids = {str(bag.get(key) or "").strip().lower() for bag in _role_bags(payload) for key in keys}
+    ids.add(env.get("ANTIGRAVITY_PARENT_CONVERSATION_ID", "").strip().lower())
+    return tuple(sorted(ids - {""}))
+
+
 def _explicit_subagent_role(
     payload: dict[str, Any], env: dict[str, str] | None = None, *, for_guard: bool = False,
 ) -> bool | None:
     """Return an explicit host role, or None when transcript inference is needed."""
     e = env if env is not None else os.environ
-    if str(e.get("ANTIGRAVITY_PARENT_CONVERSATION_ID", "")).strip():
+    if _parent_ids(payload, e):
         return True
     for flag_key in ("ANTIGRAVITY_SUBAGENT", "ANTIGRAVITY_SWARM_WORKER"):
         if str(e.get(flag_key, "")).strip().lower() in ("1", "true"):
             return True
-    bags = [payload]
-    for sub in ("common", "metadata"):
-        obj = payload.get(sub)
-        if isinstance(obj, dict):
-            bags.append(obj)
     # Positive worker evidence in any bag takes precedence over primary defaults.
     primary = False
     roots: set[str] = set()
-    for bag in bags:
+    for bag in _role_bags(payload):
         for key in ("rootConversationId", "root_conversation_id"):
             root = str(bag.get(key) or "").strip()
             if root:
-                roots.add(root)
+                roots.add(root.lower())
         for bkey in ("subagent", "isSubagent", "is_subagent", "swarmWorker", "isSwarmWorker", "is_swarm_worker"):
             if bag.get(bkey) is True:
                 return True
-        for skey in ("parentConversationId", "parent_conversation_id", "parentSessionId", "parent_session_id",
-                     "subagentId", "subagent_id"):
+        for skey in ("subagentId", "subagent_id"):
             if str(bag.get(skey) or "").strip():
                 return True
         depth = _parse_non_neg_int(bag.get("nestingDepth") if "nestingDepth" in bag else bag.get("nesting_depth"))
@@ -4527,7 +4913,7 @@ def _explicit_subagent_role(
             return True
     env_root = str(e.get("ANTIGRAVITY_ROOT_CONVERSATION_ID") or "").strip()
     if env_root:
-        roots.add(env_root)
+        roots.add(env_root.lower())
     conv_id = str(
         payload.get("conversationId")
         or payload.get("conversation_id")
@@ -4535,7 +4921,7 @@ def _explicit_subagent_role(
         or payload.get("session_id")
         or e.get("ANTIGRAVITY_CONVERSATION_ID")
         or ""
-    ).strip()
+    ).strip().lower()
     if roots:
         # Suppress main-only actions on conflicts, without inventing a worker role
         # that could promote a system notice to a parent instruction.
@@ -4547,12 +4933,72 @@ def _explicit_subagent_role(
     return False if primary else None
 
 
+def _verified_worker_context(
+    path: Path, cache: dict[str, Any] | None, checkpoint: int | None,
+) -> dict[str, Any] | None:
+    """Validate a session-scoped role independently of the latest delivery proof."""
+    if not isinstance(cache, dict) or cache.get("is_subagent") is False:
+        return None
+    anchor = cache.get("worker_anchor")
+    try:
+        if isinstance(anchor, dict) and cache.get("is_subagent") is True:
+            meta = anchor
+        else:
+            step = cache.get("up_to_step")
+            digest = cache.get("capture_sha256")
+            if type(step) is not int or not isinstance(digest, str) or not digest.strip():
+                return None
+            doc, _ = _load_verified_capture(_capture_path_for_cp(path, step + 1), digest)
+            meta = doc["meta"]
+            if meta.get("is_subagent") is not True or meta.get("checkpoint") != step + 1:
+                return None
+        cp = meta["checkpoint"]
+        if (type(cp) is not int or cp < 0 or (checkpoint is not None and cp > checkpoint)
+                or meta.get("conversation_id") != infer_cid_from_transcript_path(path)
+                or not meta.get("transcript_prefix_sha256")):
+            return None
+        cp_sha = meta.get("checkpoint_sha256")
+        if _prefix_digest_up_to(path, meta["transcript_prefix_bytes"], cp, cp_sha) != meta["transcript_prefix_sha256"]:
+            # Older snapshots can prove the preceding assignment history, not
+            # the checkpoint body. This only vetoes primary actions, never grants a retry.
+            if not meta.get("history_sha256") or _history_digest_before(path, cp) != meta["history_sha256"]:
+                return None
+            if cp_sha and _history_digest_before(path, cp, checkpoint_sha=cp_sha) is None:
+                # A revised worker summary can retain the verified assignment,
+                # but must not inherit the old checkpoint's delivery evidence.
+                _, text, _ = _locate_checkpoint_and_guard(path, cp)
+                if not _parent_checkpoint(text):
+                    return None
+                cp_sha = None
+        ids = meta.get("parent_ids", [])
+        if not ids and meta is not anchor and meta.get("result_matching_revision") not in (4, 5):
+            # Old releases matched a substring even in a user's quoted example.
+            _, text, _ = _locate_checkpoint_and_guard(path, cp)
+            if "# Parent Agent Messages" in text and not _parent_checkpoint(text):
+                return None
+        if isinstance(ids, list) and all(isinstance(x, str) and x for x in ids):
+            # An old snapshot has no checkpoint digest: bind it to the new card on migration.
+            return meta if cp_sha and "parent_ids" in meta else {"parent_ids": ids}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
 def _is_subagent_payload(
     payload: dict[str, Any], env: dict[str, str] | None = None, *, transcript: Path | None = None,
+    sealed_cache: dict[str, Any] | None = None, checkpoint: int | None = None,
 ) -> bool:
     role = _explicit_subagent_role(payload, env, for_guard=True)
     if role is None and transcript is not None:
         role = detect_subagent_transcript(transcript)
+        if role is False:
+            if _verified_worker_context(transcript, sealed_cache, checkpoint) is not None:
+                return True
+            # The first idle turn can arrive before a checkpoint is cached.
+            checkpoints, content, _ = _locate_checkpoint_and_guard(transcript, checkpoint)
+            if checkpoint is not None and (not checkpoints or checkpoints[-1] != checkpoint):
+                return True
+            return _parent_checkpoint(content)
     return role is not False
 
 
@@ -4801,6 +5247,7 @@ def _maybe_guard_idle_wakeup(
     env: dict[str, str] | None = None,
     now_ts: float | None = None,
     sleep_fn: Any = time.sleep,
+    checkpoint: int | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
     """Check whether this PreInvocation turn is a pure host idle wake-up.
 
@@ -4823,9 +5270,6 @@ def _maybe_guard_idle_wakeup(
     else:
         return "allow", None
     if not isinstance(raw_last_user, str):
-        return "allow", None
-
-    if _is_subagent_payload(payload, env, transcript=full_path if full_path.is_file() else compact_path):
         return "allow", None
 
     conv_id = str(
@@ -4887,6 +5331,9 @@ def _maybe_guard_idle_wakeup(
     if pending_status == "unknown":
         return "allow", None
     if not matched_transcript and pending_status != "idle":
+        return "allow", None
+    if _is_subagent_payload(payload, env, transcript=full_path if full_path.is_file() else compact_path,
+                            sealed_cache=state.get("sealed_cache"), checkpoint=checkpoint):
         return "allow", None
 
     # Carry-over user prompt guard: a new or non-matching user prompt always wins.
@@ -4978,6 +5425,30 @@ def run_hook() -> None:
         _run_locked_hook(payload, compact_path, full_path, state_path)
 
 
+def _legacy_tool_order(row: dict[str, Any], orders: tuple[tuple[str, ...], ...],
+                       reorder_args: bool) -> dict[str, Any]:
+    """Restore common host key orders without changing values or dropping unknown fields."""
+    raw = row.get("tool_calls")
+    if not isinstance(raw, list) or not raw:
+        return row
+    calls = []
+    for call in raw:
+        if not isinstance(call, dict):
+            calls.append(call)
+            continue
+        keys = orders[min(len(calls), len(orders) - 1)]
+        restored = {k: call[k] for k in keys if k in call}
+        restored.update(call)
+        args = call.get("args")
+        if reorder_args and isinstance(args, dict):
+            fields = ("Path", "StartLine", "EndLine", "Target", "Replacement", "CommandLine", "Cwd",
+                      "Role", "TypeName", "Prompt", "Recipient", "Message", "questions")
+            restored["args"] = {k: args[k] for k in fields if k in args}
+            restored["args"].update(args)
+        calls.append(restored)
+    return {**row, "tool_calls": calls}
+
+
 def _legacy_history_digest(
     compact_path: Path, full_path: Path, checkpoint: int, cache: dict[str, Any],
 ) -> str | None:
@@ -5003,12 +5474,21 @@ def _legacy_history_digest(
     if _prefix_digest_up_to(compact_path, size, checkpoint) == expected:
         return _history_digest_before(compact_path, checkpoint)
 
-    # Both logs may have been reserialized. Validate known JSONL encodings of
-    # the entire prefix, including planner text absent from archived summaries.
-    # No matching bytes means unknown history, never proof of equivalence.
+# A v2 snapshot without a normalized digest can prove equivalence only by
+    # reproducing its original bytes. Verify the usual host layout while measuring
+    # the possible framing lengths. Key order never changes encoded length.
+    keys = (("id", "name", "args"), ("name", "args", "id"), ("name", "id", "args"))
+    preferred = (keys[1], keys[2], keys[0])
     history = hashlib.sha256()
-    layouts = {(ordered, compact, escaped): (hashlib.sha256(), hashlib.sha256())
-               for ordered in (False, True) for compact in (False, True) for escaped in (False, True)}
+    common = (hashlib.sha256(), hashlib.sha256())
+    lengths = [0, 0]
+    rows = extra_ascii = width = 0
+
+    def envelope(row: dict[str, Any]) -> dict[str, Any]:
+        ordered = {k: row[k] for k in ("step_index", "created_at", "type", "content") if k in row}
+        ordered.update(row)
+        return ordered
+
     try:
         with full_path.open("rb") as stream:
             for raw in stream:
@@ -5019,27 +5499,81 @@ def _legacy_history_digest(
                 if type(index) is not int or index < 0:
                     return None
                 if index >= checkpoint:
-                    if (index == checkpoint and row.get("type") == "CHECKPOINT"
-                            and any(h.hexdigest() == expected for pair in layouts.values() for h in pair)):
+                    if index != checkpoint or row.get("type") != "CHECKPOINT":
+                        return None
+                    break
+                canonical = _canonical_step(row)
+                history.update(canonical)
+                batch = row.get("tool_calls")
+                if isinstance(batch, list):
+                    width = max(width, min(3, len(batch)))
+                restored = _legacy_tool_order(envelope(row), preferred, True)
+                spaced = json.dumps(restored, ensure_ascii=False).encode("utf-8")
+                for h, newline in zip(common, (b"\n", b"\r\n")):
+                    h.update(spaced)
+                    h.update(newline)
+                rows += 1
+                if not spaced.isascii():
+                    extra_ascii += len(json.dumps(restored)) - len(spaced)
+                lengths[0] += len(spaced)
+                lengths[1] += len(canonical) - 1
+            else:
+                return None
+        if any(h.hexdigest() == expected for h in common):
+            return history.hexdigest()
+
+        formats = [(compact, escaped, newline) for compact in (False, True)
+                   for escaped in ((False, True) if extra_ascii else (False,))
+                   for newline in (b"\n", b"\r\n")
+                   if lengths[compact] + (int(escaped) - int(compact)) * extra_ascii + rows * len(newline) == size]
+        if not formats:
+            return None
+
+        # Only the first three positions have distinct known encoders. Keep a
+        # bounded set of whole-stream formats, never per-record combinations.
+        patterns = {(a, b, c)[:width] for a in keys for b in keys for c in keys} if width else set()
+        orders = [((),)] + sorted(patterns)
+        variants = [((), False)] + [(order, reorder) for order in orders for reorder in (False, True)]
+        hashes = [[hashlib.sha256() for _ in range(len(variants) + 1)] for fmt in formats]
+        check = hashlib.sha256()
+        # Leave at least half the default 10s hook budget for actual recovery.
+        # Exhaustion means unknown, not equivalent. Never suppress a real edit.
+        deadline = time.monotonic() + 4.0
+        with full_path.open("rb") as stream:
+            for raw in stream:
+                if not raw.strip():
+                    continue
+                if time.monotonic() > deadline:
+                    return None
+                row = json.loads(raw)
+                if not isinstance(row, dict) or type(row.get("step_index")) is not int:
+                    return None
+                if row["step_index"] >= checkpoint:
+                    if (row["step_index"] == checkpoint and row.get("type") == "CHECKPOINT"
+                            and check.digest() == history.digest()
+                            and any(h.hexdigest() == expected for group in hashes for h in group)):
                         return history.hexdigest()
                     return None
-                history.update(_canonical_step(row))
-                # Preserve input order or restore the legacy envelope before optional fields.
-                envelope = {k: row[k] for k in ("step_index", "created_at", "type", "content") if k in row}
-                envelope.update(row)
-                for (ordered, compact, escaped), (lf, crlf) in layouts.items():
-                    data = json.dumps(envelope if ordered else row, ensure_ascii=escaped,
-                                      separators=(",", ":") if compact else None).encode("utf-8")
-                    lf.update(data)
-                    lf.update(b"\n")
-                    crlf.update(data)
-                    crlf.update(b"\r\n")
+                check.update(_canonical_step(row))
+                ordered = envelope(row)
+                for (compact, escaped, newline), group in zip(formats, hashes):
+                    def encode(item: dict[str, Any]) -> bytes:
+                        return json.dumps(item, ensure_ascii=escaped,
+                                          separators=(",", ":") if compact else None).encode("utf-8") + newline
+                    group[0].update(encode(row))
+                    regular = encode(ordered)
+                    for h, (order, reorder) in zip(group[1:], variants):
+                        if order and row.get("tool_calls"):
+                            h.update(encode(_legacy_tool_order(ordered, order, reorder)))
+                        else:
+                            h.update(regular)
     except (OSError, ValueError):
         return None
     return None
 
 
-def _history_digest_before(path: Path, checkpoint: int, *, include_checkpoint: bool = False) -> str | None:
+def _history_digest_before(path: Path, checkpoint: int, *, include_checkpoint: bool = False,
+                           checkpoint_sha: str | None = None, visible: set[int] | None = None) -> str | None:
     """Recompute canonical history only on recovery paths with no usable byte match."""
     history = hashlib.sha256()
     try:
@@ -5047,20 +5581,161 @@ def _history_digest_before(path: Path, checkpoint: int, *, include_checkpoint: b
             for raw in stream:
                 if not raw.strip():
                     continue
-                record = json.loads(raw)
+                try:
+                    record = json.loads(raw)
+                except ValueError:
+                    record = None
                 index = record.get("step_index") if isinstance(record, dict) else None
                 if type(index) is not int or index < 0:
-                    return None
+                    if not include_checkpoint:
+                        return None
+                    # Bind damaged pending rows byte-for-byte, separate from canonical JSON.
+                    history.update(b"\xff" + hashlib.sha256(raw).digest())
+                    continue
                 if index >= checkpoint:
                     if index == checkpoint and record.get("type") == "CHECKPOINT":
+                        if checkpoint_sha and hashlib.sha256(_canonical_step(record)).hexdigest() != checkpoint_sha:
+                            return None
                         if include_checkpoint:
                             history.update(_canonical_step(record))
                         return history.hexdigest()
                     return None
+                if visible is not None:
+                    visible.add(index)
+                    record = _comparison_step(record)
                 history.update(_canonical_step(record))
     except (OSError, ValueError):
         return None
     return None
+
+
+def _comparison_step(record: dict[str, Any]) -> dict[str, Any]:
+    """Normalize equivalent transcript spellings only for cross-log comparison."""
+    normalized = record.copy()
+    calls = record.get("tool_calls")
+    if calls is None or calls == []:
+        normalized.pop("tool_calls", None)
+    elif isinstance(calls, list):
+        result = []
+        for call in calls:
+            if isinstance(call, dict):
+                call = _comparison_id(call, call=True)
+            result.append(call)
+        normalized["tool_calls"] = result
+    return _comparison_id(normalized)
+
+
+def _comparison_id(obj: dict[str, Any], *, call: bool = False) -> dict[str, Any]:
+    keys = ("id", "tool_call_id", "toolCallId") if call else ("tool_call_id", "toolCallId")
+    ident = _tool_id(obj, call=call)
+    if ident is None:
+        # Preserve contradictory fields as evidence. They can match identical
+        # history, but _PendingTools must never use them to confirm a result.
+        return obj
+    out = {k: v for k, v in obj.items() if k not in keys}
+    if ident:
+        out[keys[0]] = ident
+    return out
+
+
+@dataclass(frozen=True)
+class _PendingProof:
+    digest: str
+    until: int
+    extends_previous: bool
+
+
+def _pending_proof(compact: Path, full: Path, checkpoint: int,
+                   previous: str | None, until: int, ancestors: Any = None) -> _PendingProof | None:
+    """Verify the saved portion and extend it in one pass, without storing transcript text."""
+    visible: set[int] = set()
+    compact_sha = _history_digest_before(compact, checkpoint, include_checkpoint=True, visible=visible)
+    if not compact_sha:
+        return None
+    try:
+        lineage = resolve_fork_ancestors(full if read_first_step_info(full) else compact, ancestors)
+        fork = _fork_digest(lineage)
+        history = hashlib.sha256()
+        covered = 0
+
+        def seal() -> str:
+            if not fork and not covered:
+                return compact_sha
+            proof = history.copy()
+            proof.update(fork.encode("ascii"))
+            proof.update(compact_sha.encode("ascii"))
+            return proof.hexdigest()
+
+        prior = seal() if until == 0 else None
+        if full.is_file():
+            with full.open("r", encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    row = _parse_archive_step(line)
+                    if row is None:
+                        continue
+                    index = row["step_index"]
+                    if index >= checkpoint:
+                        break
+                    if index not in visible:
+                        if index < covered:
+                            return None
+                        history.update(_canonical_step(_comparison_step(row)))
+                        covered = index + 1
+                        if covered == until:
+                            prior = seal()
+        # An absent or truncated witness can never replace stronger evidence.
+        if prior is None and until - 1 not in visible:
+            return None
+        return _PendingProof(seal(), covered, bool(previous) and prior == previous)
+    except (OSError, ValueError):
+        return None
+
+
+def _checkpoint_agrees(compact_path: Path, full_path: Path, checkpoint: int) -> bool:
+    """Match a compact subset in one pass. A damaged row can explain a gap,
+    never a conflicting valid step or the checkpoint itself.
+    """
+    try:
+        with compact_path.open("r", encoding="utf-8", errors="replace") as compact, \
+                full_path.open("r", encoding="utf-8", errors="replace") as full:
+            right = None
+            gaps = 0
+            previous = -1
+            for line in compact:
+                left = _parse_archive_step(line)
+                if left is None:
+                    continue
+                index = left["step_index"]
+                while right is None or right["step_index"] < index:
+                    raw = full.readline()
+                    if not raw:
+                        return False
+                    right = _parse_archive_step(raw)
+                    if right is None:
+                        gaps += bool(raw.strip())
+                    else:
+                        if right["step_index"] <= previous:
+                            return False
+                        previous = right["step_index"]
+                        if previous < index:
+                            gaps = 0
+                if right["step_index"] > index:
+                    if gaps and index < checkpoint:
+                        gaps -= 1
+                        continue
+                    return False
+                if left != right:
+                    a, b = _comparison_step(left), _comparison_step(right)
+                    if (any(a.get(k) != b.get(k) for k in ("type", "tool_calls", "tool_call_id", "toolCallId"))
+                            or any((a.get(k) or "") != (b.get(k) or "") for k in ("content", "status"))):
+                        return False
+                if index >= checkpoint:
+                    return index == checkpoint and right.get("type") == "CHECKPOINT"
+                right = None
+                gaps = 0
+    except (OSError, ValueError):
+        return False
+    return False
 
 
 def _retry_matches_capture(retry: Path, full_path: Path, checkpoint: int) -> bool:
@@ -5073,13 +5748,17 @@ def _retry_matches_capture(retry: Path, full_path: Path, checkpoint: int) -> boo
         meta = doc["meta"]
         if meta["checkpoint"] != checkpoint or meta["conversation_id"] != infer_cid_from_transcript_path(full_path):
             return False
+        checkpoint_sha = meta.get("checkpoint_sha256")
+        if not checkpoint_sha or ((meta.get("fork_sha256") or meta.get("fork_incomplete"))
+                                 and not _fork_matches(full_path, meta)):
+            return False
         if (meta["transcript_prefix_sha256"] and _prefix_digest_up_to(
-                full_path, meta["transcript_prefix_bytes"], checkpoint) == meta["transcript_prefix_sha256"]):
+                full_path, meta["transcript_prefix_bytes"], checkpoint, checkpoint_sha) == meta["transcript_prefix_sha256"]):
             return True
         # Permit a JSON rewrite only against the verified capture's normalized
         # history. Do not guess across a damaged row or a different checkpoint.
         digest = meta.get("history_sha256")
-        return bool(digest) and digest == _history_digest_before(full_path, checkpoint)
+        return bool(digest) and digest == _history_digest_before(full_path, checkpoint, checkpoint_sha=checkpoint_sha)
     except (OSError, ValueError, TypeError, KeyError):
         return False
 
@@ -5096,12 +5775,27 @@ def _run_locked_hook(payload: dict[str, Any], compact_path: Path, full_path: Pat
     sealed_cache = state.get("sealed_cache")
     pending_checkpoint = state.get("pending_checkpoint")
     pending_sha = state.get("pending_sha256")
+    pending_until = state.get("pending_until", 0)
+    if type(pending_until) is not int or pending_until < 0:
+        pending_sha, pending_until = None, 0
     idle_guard_state = state.get("idle_guard")
 
     prev_prefix_sha = state.get("checked_prefix_sha256", "")
 
-    # Fast-path idle wake-up guard (only inspects on invocationNum == 0 with explicit lastUserInput).
-    idle_action, updated_ig = _maybe_guard_idle_wakeup(payload, compact_path, full_path, state)
+    latest_cp, max_step, new_offset, latest_tokens, saw_nudge, scanned_prefix_sha = scan_compact_tail(
+        compact_path, prev_offset, prev_cp, prev_tokens, prev_prefix_sha, return_prefix_sha=True,
+    )
+    if prev_cp is not None and (latest_cp is None or latest_cp < prev_cp):
+        # A rewind in only one log cannot revoke an established worker identity
+        # or justify issuing a card for an earlier checkpoint.
+        if full_path.is_file() and _verified_worker_context(full_path, sealed_cache, None) is not None:
+            complete, _, _ = _locate_checkpoint_and_guard(full_path, prev_cp)
+            if complete and complete[-1] == prev_cp:
+                print("{}")
+                return
+        if latest_cp is None:
+            sealed_cache = None
+    idle_action, updated_ig = _maybe_guard_idle_wakeup(payload, compact_path, full_path, state, checkpoint=latest_cp)
     if updated_ig is not None:
         idle_guard_state = updated_ig
         if idle_action == "block":
@@ -5111,15 +5805,13 @@ def _run_locked_hook(payload: dict[str, Any], compact_path: Path, full_path: Pat
                 checked_prefix_sha256=prev_prefix_sha,
                 pending_checkpoint=pending_checkpoint,
                 pending_sha256=pending_sha,
+                pending_until=pending_until,
                 idle_guard=idle_guard_state,
             )
             # Do not block if we cannot persist the cooldown.
             print(json.dumps({"terminationBehavior": "terminate"} if saved else {}))
             return
 
-    latest_cp, max_step, new_offset, latest_tokens, saw_nudge, scanned_prefix_sha = scan_compact_tail(
-        compact_path, prev_offset, prev_cp, prev_tokens, prev_prefix_sha, return_prefix_sha=True,
-    )
     cur_epoch = latest_cp if latest_cp is not None else -1
     if saw_nudge:
         nudge_epoch = cur_epoch
@@ -5127,20 +5819,29 @@ def _run_locked_hook(payload: dict[str, Any], compact_path: Path, full_path: Pat
     retry = state_path.with_suffix(".retry")
 
     def commit(ancestors: list[dict[str, Any]] | None, cache: dict[str, Any] | None) -> bool:
+        # A temporary rewind cannot acknowledge or forget an outstanding checkpoint.
+        retain = pending_checkpoint is not None and (latest_cp is None or latest_cp < pending_checkpoint)
         saved = save_state(state_path, latest_cp, new_offset, ancestors, latest_tokens, nudge_epoch, cache,
-                           checked_prefix_sha256=scanned_prefix_sha, idle_guard=idle_guard_state)
-        if saved and retry.is_file():
+                           checked_prefix_sha256=scanned_prefix_sha, idle_guard=idle_guard_state,
+                           pending_checkpoint=pending_checkpoint if retain else None,
+                           pending_sha256=pending_sha, pending_until=pending_until)
+        if saved and not retain and latest_cp is not None and retry.is_file():
             try:
                 retry.unlink()
             except OSError:
                 pass
         return saved
 
-    def defer_checkpoint() -> None:
+    def defer_checkpoint(proof: _PendingProof | None = None) -> None:
+        if proof is None:
+            proof = _pending_proof(compact_path, full_path, latest_cp, None, 0, cached_ancestors)
+        if not proof or (pending_checkpoint == latest_cp and proof.digest == pending_sha
+                         and proof.until == pending_until):
+            return
         save_state(state_path, prev_cp, prev_offset, cached_ancestors, prev_tokens,
                    state.get("last_nudge_epoch"), sealed_cache,
                    checked_prefix_sha256=prev_prefix_sha, pending_checkpoint=latest_cp,
-                    pending_sha256=_history_digest_before(compact_path, latest_cp, include_checkpoint=True),
+                   pending_sha256=proof.digest, pending_until=proof.until,
                    idle_guard=idle_guard_state)
 
     # A checkpoint number alone does not identify a revision.
@@ -5159,9 +5860,13 @@ def _run_locked_hook(payload: dict[str, Any], compact_path: Path, full_path: Pat
             stamp = [st.st_size, st.st_mtime_ns]
             if (sealed_cache.get("full_stamp") != stamp or new_offset < prev_offset
                     or (new_offset == prev_offset and scanned_prefix_sha != prev_prefix_sha)):
-                refresh = repair_only or _prefix_digest_up_to(full_path, size, latest_cp) != digest
+                refresh = repair_only or _prefix_digest_up_to(
+                    full_path, size, latest_cp, sealed_cache.get("checkpoint_sha256")) != digest
                 if not refresh:
                     sealed_cache["full_stamp"] = stamp
+        if (sealed_cache.get("fork_sha256") or sealed_cache.get("fork_incomplete")) and not _fork_matches(
+                full_path, sealed_cache, cached_ancestors=cached_ancestors):
+            refresh = True
 
     if latest_cp is None or (latest_cp == prev_cp and not refresh):
         nudge_enabled = os.environ.get("AGY_RECALL_NUDGE", os.environ.get("AGY_REHYDRATE_NUDGE", "1")).strip() != "0"
@@ -5174,7 +5879,8 @@ def _run_locked_hook(payload: dict[str, Any], compact_path: Path, full_path: Pat
             nudge_enabled
             and latest_tokens >= hw_limit
             and nudge_epoch != cur_epoch
-            and not _is_subagent_payload(payload, transcript=full_path if full_path.is_file() else compact_path)
+            and not _is_subagent_payload(payload, transcript=full_path if full_path.is_file() else compact_path,
+                                         sealed_cache=sealed_cache, checkpoint=latest_cp)
         ):
             nudge_epoch = cur_epoch
             if not commit(cached_ancestors, sealed_cache):
@@ -5198,16 +5904,31 @@ def _run_locked_hook(payload: dict[str, Any], compact_path: Path, full_path: Pat
     first_observation = not had_state or (prev_cp is None and prev_offset == 0 and pending_checkpoint is not None)
     # Appends and serialization changes preserve the pending grant. A rewind,
     # replaced history or legacy bare step number must not bypass the age limit.
-    same_pending = (pending_checkpoint == latest_cp and bool(pending_sha)
-                    and pending_sha == _history_digest_before(compact_path, latest_cp, include_checkpoint=True))
+    proof = None
+    if pending_checkpoint == latest_cp and pending_sha:
+        proof = _pending_proof(compact_path, full_path, latest_cp, pending_sha, pending_until, cached_ancestors)
+        if not proof or (not proof.extends_previous and not fresh):
+            # Incomplete or conflicting evidence: neither consume nor transfer the grant.
+            print("{}")
+            return
+    same_pending = proof is not None and proof.extends_previous
     if not checkpoints or checkpoints[-1] != latest_cp:
-        if fresh and not same_pending:
-            defer_checkpoint()
+        if fresh or same_pending:
+            defer_checkpoint(proof)
         print("{}")
         return
 
     expired = not fresh and not same_pending and (first_observation or pending_checkpoint == latest_cp)
-    if (already_done and not refresh) or (expired and not _retry_matches_capture(retry, full_path, latest_cp)):
+    skip_expired = expired and not _retry_matches_capture(retry, full_path, latest_cp)
+    # A retained compact grant must never authorize a different full history.
+    # Check before trusting a delivery marker that could belong to that other history.
+    if not refresh and not skip_expired and not _checkpoint_agrees(compact_path, full_path, latest_cp):
+        if fresh or same_pending:
+            defer_checkpoint(proof)
+        print("{}")
+        return
+
+    if (already_done and not refresh) or skip_expired:
         ancestors = resolve_fork_ancestors(full_path, cached_ancestors)
         commit(ancestors, sealed_cache)
         print("{}")
@@ -5219,7 +5940,30 @@ def _run_locked_hook(payload: dict[str, Any], compact_path: Path, full_path: Pat
     if payload.get("cwd"):
         ws_paths.append(str(payload["cwd"]))
 
-    ancestors = resolve_fork_ancestors(full_path, None if refresh else cached_ancestors)
+    ancestors = resolve_fork_ancestors(full_path, cached_ancestors)
+    if sealed_cache and sealed_cache.get("fork_sha256") and cached_ancestors:
+        # A temporary truncation or unavailable ancestor is not evidence of a
+        # changed assignment. Keep the last complete card until the chain returns.
+        previous = [seg for seg in cached_ancestors if isinstance(seg, dict)]
+        child = infer_cid_from_transcript_path(full_path)
+        # A promoted full log can subsume an older grandparent segment.
+        unavailable = not ancestors or (len(ancestors) < len(previous) and ancestors[0]["min_step"] != 0)
+        for old, new in zip(reversed(previous), reversed(ancestors)):
+            if old.get("cid") != new["cid"]:
+                # Only authoritative evidence may replace a delivered branch.
+                # A correction may also shorten or lengthen the complete chain.
+                _, _, explicit = load_history_fork_hints(full_path.parents[3])
+                unavailable = explicit.get(child) != new["cid"] or ancestors[0]["min_step"] != 0
+                break
+            if (Path(str(old.get("path"))).name == "transcript_full.jsonl"
+                    and Path(new["path"]).name != "transcript_full.jsonl"):
+                unavailable = True
+                break
+            child = new["cid"]
+        first = read_first_step_info(full_path)
+        if unavailable and first and first[0] > 0:
+            print("{}")
+            return
     if refresh and sealed_cache and not sealed_cache.get("history_sha256") and not already_done:
         previous_history = _legacy_history_digest(compact_path, full_path, latest_cp, sealed_cache)
         if previous_history:
@@ -5228,15 +5972,17 @@ def _run_locked_hook(payload: dict[str, Any], compact_path: Path, full_path: Pat
             sealed_cache = {**sealed_cache, "history_sha256": previous_history}
             if not save_state(state_path, prev_cp, prev_offset, cached_ancestors, prev_tokens,
                               state.get("last_nudge_epoch"), sealed_cache, checked_prefix_sha256=prev_prefix_sha,
-                              pending_checkpoint=pending_checkpoint, pending_sha256=pending_sha,
+                              pending_checkpoint=pending_checkpoint, pending_sha256=pending_sha, pending_until=pending_until,
                               idle_guard=idle_guard_state):
                 print("{}")
                 return
     before = full_path.stat()
+    role = _explicit_subagent_role(payload)
+    parents = _parent_ids(payload, os.environ)
     res = build_rehydration(
         full_path, up_to_checkpoint_step=latest_cp, ancestors=ancestors, workspace_paths=ws_paths,
         sealed_cache=None if refresh else sealed_cache, require_exact_checkpoint=True,
-        explicit_subagent=_explicit_subagent_role(payload),
+        explicit_subagent=role, parent_ids=parents, role_cache=sealed_cache,
     )
     if res is None:
         print("{}")
@@ -5245,12 +5991,13 @@ def _run_locked_hook(payload: dict[str, Any], compact_path: Path, full_path: Pat
     _, stats = res
     if not stats["capture_path"]:
         # Never acknowledge or inject an opening backed only by in-memory data.
-        defer_checkpoint()
+        defer_checkpoint(proof)
         print("{}")
         return
     cache = stats["sealed_cache"]
     cache["full_stamp"] = [before.st_size, before.st_mtime_ns]
-    if refresh and sealed_cache and sealed_cache.get("history_sha256") == cache["history_sha256"]:
+    if (refresh and sealed_cache and sealed_cache.get("history_sha256") == cache["history_sha256"]
+            and sealed_cache.get("fork_sha256") == cache.get("fork_sha256")):
         repair_only = True
     deliver = not (repair_only or already_done or stats["already_delivered"])
     saved = commit(ancestors, cache)
