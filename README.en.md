@@ -13,7 +13,7 @@
   <a href="./.github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-Linux%20%7C%20macOS%20%7C%20Windows-4A7C59?style=flat-square" alt="Cross-platform CI"></a>
 </p>
 
-**agy-recall** is a zero-dependency memory hook and on-demand history lookup tool for Antigravity (`agy` CLI and Desktop 2.0). Whenever a session runs `/compact` or hits automatic 512K compaction, it saves a structured local snapshot, brings active code edits, confirmed decisions, and the task list into the new window, and lets you look up earlier details in the original session log. Tested on a real 861-step coding session, it kept post-compaction context down to **12.1%** of the 512K window (`61.8K tokens`), hit **0 redundant re-reads** across 39 subsequent file reads, and sustained a **96.22%** prompt cache hit rate.
+**agy-recall** is a zero-dependency memory hook and on-demand history lookup tool for Antigravity (`agy` CLI and Desktop 2.0). Whenever a session runs `/compact` or hits automatic 512K compaction, it saves a structured local snapshot, brings active code edits, confirmed decisions, and the task list into the new window, and lets you look up earlier details in the original session log. In the reproducible `v4.2.5` synthetic benchmark, the default `progressive` profile cuts heavy-coding handoff payload by **68.6%** (single-part `14.5 KB` delivery, 126 checks); across 3 consecutive compactions (126 turns) of a 3,724-step (`10.7 MB`) live session, every handoff landed in 1 part (`34.5–36.0 KB`) with 0 duplicate triggers, 0 errors, and **95.7%–97.7%** active-streak cache hit rates.
 
 > [**v4.2.5**](CHANGELOG.md#425---2026-12-28) improves worker identity, tool result matching and fork recovery, and speeds up legacy log verification during upgrades. No configuration changes are required.
 
@@ -122,20 +122,30 @@ python -X utf8 ~/.gemini/config/hooks/agy_recall.py --cid 7739f9f1 --search "Ass
 
 ## Real-World Results & Benchmarks
 
-### Live 512K Coding Session (861 Steps)
+### Live Multi-Compaction Session (v4.2.5, 2026-12-28 – 12-29, 1 × 3,724-Step Session / 3 Cycles)
 
-Measured end-to-end on a real multi-agent coding session (861 steps total, `2.33 MB` log, auto-compacted at `step=585` upon reaching `513,436 tokens`):
+Measured across 3 consecutive `v4.2.5` (`result_matching_revision = 5`) compactions on one real 3,724-step (`10.73 MB`) market-analysis session using the default `progressive` profile (`126` post-recovery turns total). Scope note: this non-coding session had `0` recently edited code files mounted (`mounted_file_count = 0`), so code-range re-read avoidance is not measured here, and no host idle wake-up notices occurred (`idle_guard` unexercised). The few `<80%` turns were post-compaction cold starts and multi-hour idle TTL expirations:
 
-| What We Measured | Live Session Numbers (861 Steps @ Step 585 Compaction) | Practical Outcome |
+| Compaction Cycle (Date) | Pre → Post Recovery (512K Share / Freed) | Snapshot / Handoff (Parts) | Post Turns | Steady / All Cache Hit (Best `>=80%` Streak) | CLI Lookups | Nudges / Dup / Err |
+| :--- | :--- | :--- | ---: | :--- | :--- | :--- |
+| **`cp=2984`** (12-28) | `425,542` → **`82,838`** (`15.8%` / `−80.5%`) | `230.9 KB` / **`34,470 B` (1p)** | `46` | **`92.71%`** / `92.14%` (`20` turns `97.47%`) | `0` | `1` / `0` / `0` |
+| **`cp=3273`** (12-28) | `473,560` → **`78,517`** (`15.0%` / `−83.4%`) | `251.3 KB` / **`35,381 B` (1p)** | `53` | **`91.90%`** / `91.43%` (`29` turns `97.72%`) | `0` | `1` / `0` / `0` |
+| **`cp=3596`** (12-29) | `491,207` → **`72,077`** (`13.7%` / `−85.3%`) | `270.9 KB` / **`36,045 B` (1p)** | `27` | **`90.30%`** / `88.90%` (`25` turns `95.72%`) | **`4`** (`--list`/`--select`/`--expand`) | `0` (at `258K`) / `0` / `0` |
+
+### Historical Live 512K Coding Session Reference (v4.0.2, 2026-11-27, 1 × 861-Step Session)
+
+The figures below come from a single historical **`v4.0.2` (`2026-11-27`, `balanced` profile)** session (multi-agent coding session, 861 steps total, `2.33 MB` log, auto-compacted at `step=585` upon reaching `513,436 tokens`). They are **not** new `v4.2.5` live measurements; fresh `v4.2.5` live results will be added under the same methodology once collected:
+
+| What Was Measured | Historical Reference (v4.0.2 · 2026-11-27 · 861 Steps @ Step 585) | Observed Outcome |
 | :--- | :--- | :--- |
 | **Window space saved** | `513,436 tokens` → **`61,810 tokens` after recovery** (**`12.1%`** of the 512K window); `81,453 B` saved locally, delivered cleanly in 2 parts (`41,034 B` + `20,915 B`) | **`88.0%` of the window freed** with zero truncation |
 | **No repeat file re-reads** | Across **39** post-compaction `read_file` calls, **`0` repeat reads** of already-restored line ranges (only read the unmounted middle lines `65–160` once) | **Zero wasted file-read round-trips** |
 | **Looking up old details later** | Nearly 200 steps after compaction, one `--search` call pinpointed pre-compaction env definitions from `step=581/584` | **Instant recall across compaction boundaries** |
 | **Stability & prompt cache** | Fired once with 0 duplicate triggers or errors across 77 later turns; **`96.22%`** cache hit rate over 77 post-recovery turns (**`96.01%`** across all 78 turns, peaking at **`99.19%`** across 46 straight turns) | **Fires once cleanly without thrashing cache** |
 
-### Reproducible Local Benchmark (current source)
+### Reproducible Local Benchmark (v4.2.5, 2026-12-28)
 
-`benchmarks/replay_bench.py` runs four synthetic scenarios in isolated directories. The table reports median build times from five runs on Python 3.15.3 / Windows. The 861-step session above is a historical observation, not a prediction of cache hit rates.
+`benchmarks/replay_bench.py` runs four synthetic scenarios in isolated directories. The table reports median build times from five runs on Python 3.15.3 / Windows. The live sessions above are single-environment observations, not a prediction of cache hit rates.
 
 | Scenario | `full` | `balanced` | `progressive` (default) | `progressive` vs `full` | `progressive` Build (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
