@@ -132,20 +132,9 @@ Measured across 3 consecutive `v4.2.5` (`result_matching_revision = 5`) compacti
 | **`cp=3273`** (12-28) | `473,560` → **`78,517`** (`15.0%` / `−83.4%`) | `251.3 KB` / **`35,381 B` (1p)** | `53` | **`91.90%`** / `91.43%` (`29` turns `97.72%`) | `0` | `1` / `0` / `0` |
 | **`cp=3596`** (12-29) | `491,207` → **`72,077`** (`13.7%` / `−85.3%`) | `270.9 KB` / **`36,045 B` (1p)** | `27` | **`90.30%`** / `88.90%` (`25` turns `95.72%`) | **`4`** (`--list`/`--select`/`--expand`) | `0` (at `258K`) / `0` / `0` |
 
-### Historical Live 512K Coding Session Reference (v4.0.2, 2026-11-27, 1 × 861-Step Session)
-
-The figures below come from a single historical **`v4.0.2` (`2026-11-27`, `balanced` profile)** session (multi-agent coding session, 861 steps total, `2.33 MB` log, auto-compacted at `step=585` upon reaching `513,436 tokens`). They are **not** new `v4.2.5` live measurements; fresh `v4.2.5` live results will be added under the same methodology once collected:
-
-| What Was Measured | Historical Reference (v4.0.2 · 2026-11-27 · 861 Steps @ Step 585) | Observed Outcome |
-| :--- | :--- | :--- |
-| **Window space saved** | `513,436 tokens` → **`61,810 tokens` after recovery** (**`12.1%`** of the 512K window); `81,453 B` saved locally, delivered cleanly in 2 parts (`41,034 B` + `20,915 B`) | **`88.0%` of the window freed** with zero truncation |
-| **No repeat file re-reads** | Across **39** post-compaction `read_file` calls, **`0` repeat reads** of already-restored line ranges (only read the unmounted middle lines `65–160` once) | **Zero wasted file-read round-trips** |
-| **Looking up old details later** | Nearly 200 steps after compaction, one `--search` call pinpointed pre-compaction env definitions from `step=581/584` | **Instant recall across compaction boundaries** |
-| **Stability & prompt cache** | Fired once with 0 duplicate triggers or errors across 77 later turns; **`96.22%`** cache hit rate over 77 post-recovery turns (**`96.01%`** across all 78 turns, peaking at **`99.19%`** across 46 straight turns) | **Fires once cleanly without thrashing cache** |
-
 ### Reproducible Local Benchmark (v4.2.5, 2026-12-28)
 
-`benchmarks/replay_bench.py` runs four synthetic scenarios in isolated directories. The table reports median build times from five runs on Python 3.15.3 / Windows. The live sessions above are single-environment observations, not a prediction of cache hit rates.
+`benchmarks/replay_bench.py` runs four synthetic scenarios in isolated directories. The table reports median build times from five runs on Python 3.15.3 / Windows. The live session above is a single-environment observation, not a prediction of cache hit rates.
 
 | Scenario | `full` | `balanced` | `progressive` (default) | `progressive` vs `full` | `progressive` Build (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
